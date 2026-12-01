@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from spire_reactor.tags.schema import QUALITY_GOOD, eia_price_tag, ercot_lmp_tag, format_period_date
+from spire_reactor.tags.schema import (
+    QUALITY_GOOD,
+    eia_price_tag,
+    ercot_lmp_tag,
+    format_period_date,
+    utc_now,
+)
 from spire_reactor.tags.store import TagSample, get_store
 
 HOUSTON_ENTITY = "HB_HOUSTON"
@@ -41,11 +47,27 @@ def _sample(store: Any, tag: str, *, quality: str = QUALITY_GOOD) -> TagSample |
     return sample
 
 
+def latest_eia_gas(store: Any, *, quality: str = QUALITY_GOOD) -> TagSample | None:
+    """Newest stored EIA period. The history series wins over an older clock timestamp."""
+    tag = eia_price_tag()
+    sample = _sample(store, tag, quality=quality)
+    end = utc_now()
+    points = store.series(tag, end - timedelta(days=120), end, quality=quality)
+    if not points:
+        return sample
+    newest = max(points, key=lambda row: (format_period_date(row.ts_utc), row.ts_utc))
+    if sample is None:
+        return newest
+    if format_period_date(newest.ts_utc) >= format_period_date(sample.ts_utc):
+        return newest
+    return sample
+
+
 def implied_heat_rate(*, store: Any | None = None, quality: str = QUALITY_GOOD) -> dict[str, Any]:
-    """Houston LMP (USD/MWh) / Henry Hub (USD/MMBtu) → MMBtu/MWh."""
+    """Houston LMP (USD/MWh) / the newest Henry Hub period (USD/MMBtu) → MMBtu/MWh."""
     store = store or get_store()
     houston = _sample(store, houston_lmp_tag(), quality=quality)
-    henry = _sample(store, eia_price_tag(), quality=quality)
+    henry = latest_eia_gas(store, quality=quality)
     gas_date = gas_period_label(henry.ts_utc if henry else None)
     label = f"Houston LMP ÷ Henry Hub (EIA, {gas_date})"
     missing: list[str] = []

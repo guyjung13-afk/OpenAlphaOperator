@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import time
@@ -80,6 +81,15 @@ IEM_NEXRAD_TILE_URL = os.getenv(
 )
 _RADAR_CACHE_TTL = float(os.getenv("RADAR_CACHE_SECONDS", "300"))
 _radar_cache: dict[str, Any] = {"expires_at": 0.0, "result": None}
+# Desk map: ERCOT load centers, with Houston in the southeast of the frame.
+RADAR_VIEW_LAT = 30.9
+RADAR_VIEW_LON = -97.5
+RADAR_VIEW_ZOOM = 5.5
+_RADAR_TILE_ZOOM = 6
+# Visible RainViewer echoes. Faint smoothing fringes stay under this alpha.
+_RADAR_ECHO_ALPHA = 80
+_RADAR_ECHO_PIXELS = 40
+RADAR_STALE_MINUTES = 15
 
 
 def _http_timeout() -> httpx.Timeout:
@@ -242,8 +252,78 @@ def _radar_unavailable(message: str) -> dict[str, Any]:
         "tile_url": None,
         "time_unix": None,
         "observed_at": None,
+        "precip_in_view": None,
         "error": message,
     }
+
+
+def _slippy_tile(lat: float, lon: float, zoom: int) -> tuple[int, int]:
+    """XYZ tile that contains this lat/lon. Zoom is an integer tile level."""
+    scale = 2**zoom
+    x = int((float(lon) + 180.0) / 360.0 * scale)
+    lat_rad = math.radians(float(lat))
+    y = int((1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * scale)
+    limit = scale - 1
+    return max(0, min(limit, x)), max(0, min(limit, y))
+
+
+def _png_has_echo(data: bytes) -> Optional[bool]:
+    """True when the tile has a visible echo. None when it has no alpha channel."""
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001 — echo check is optional
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if "A" not in image.getbands():
+                return None
+            alpha = image.convert("RGBA").getchannel("A")
+            count = sum(1 for value in alpha.getdata() if value >= _RADAR_ECHO_ALPHA)
+    except Exception:  # noqa: BLE001 — a bad tile must not blank the map
+        return None
+    return count >= _RADAR_ECHO_PIXELS
+
+
+def _precip_in_view(client: httpx.Client, tile_url: str) -> Optional[bool]:
+    """
+    True when a sampled radar tile has an echo, False when the samples are clear.
+
+    Checks the Houston tile and the desk-map center tile (two fetches). None
+    means the tiles could not be read, so the desk must not guess.
+    """
+    if "{z}" not in tile_url or "{x}" not in tile_url or "{y}" not in tile_url:
+        return None
+    spots = ((DEFAULT_LAT, DEFAULT_LON), (RADAR_VIEW_LAT, RADAR_VIEW_LON))
+    seen: set[tuple[int, int]] = set()
+    checked = False
+    echo = False
+    headers = {**_HTTP_HEADERS, "Accept": "image/png,image/*,*/*"}
+    for lat, lon in spots:
+        tile = _slippy_tile(lat, lon, _RADAR_TILE_ZOOM)
+        if tile in seen:
+            continue
+        seen.add(tile)
+        x, y = tile
+        url = (
+            tile_url.replace("{z}", str(_RADAR_TILE_ZOOM))
+            .replace("{x}", str(x))
+            .replace("{y}", str(y))
+        )
+        try:
+            resp = client.get(url, headers=headers)
+            resp.raise_for_status()
+        except Exception:  # noqa: BLE001 — overlay still draws if a probe fails
+            continue
+        echo_here = _png_has_echo(resp.content)
+        if echo_here is None:
+            continue
+        checked = True
+        if echo_here:
+            echo = True
+            break
+    if not checked:
+        return None
+    return echo
 
 
 def _radar_from_rainviewer(data: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -270,6 +350,7 @@ def _radar_from_rainviewer(data: dict[str, Any]) -> Optional[dict[str, Any]]:
         "tile_url": f"{host}{path}{_RAINVIEWER_TILE_SUFFIX}",
         "time_unix": unix,
         "observed_at": observed.isoformat(),
+        "precip_in_view": None,
         "message": "RainViewer past frame",
     }
 
@@ -294,6 +375,7 @@ def _iem_nexrad_overlay(client: httpx.Client) -> dict[str, Any]:
         "tile_url": template,
         "time_unix": None,
         "observed_at": None,
+        "precip_in_view": None,
         "message": "Iowa Environmental Mesonet NEXRAD composite",
     }
 
@@ -319,17 +401,22 @@ def fetch_radar_overlay(client: Optional[httpx.Client] = None) -> dict[str, Any]
             resp.raise_for_status()
             parsed = _radar_from_rainviewer(resp.json())
             if parsed is not None:
+                parsed["precip_in_view"] = _precip_in_view(client, str(parsed["tile_url"]))
                 result = parsed
             else:
                 errors.append("RainViewer: no past radar frame")
                 result = _iem_nexrad_overlay(client)
-                if not result.get("ok"):
+                if result.get("ok"):
+                    result["precip_in_view"] = _precip_in_view(client, str(result.get("tile_url") or ""))
+                else:
                     errors.append(str(result.get("error") or "IEM NEXRAD failed"))
                     result = _radar_unavailable("; ".join(errors))
         except Exception as exc:  # noqa: BLE001 — try the IEM fallback
             errors.append(f"{RAINVIEWER_MAPS_URL}: {exc}")
             result = _iem_nexrad_overlay(client)
-            if not result.get("ok"):
+            if result.get("ok"):
+                result["precip_in_view"] = _precip_in_view(client, str(result.get("tile_url") or ""))
+            else:
                 errors.append(str(result.get("error") or "IEM NEXRAD failed"))
                 result = _radar_unavailable("; ".join(errors))
     finally:

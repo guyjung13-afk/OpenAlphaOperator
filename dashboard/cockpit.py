@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import html
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
@@ -21,7 +21,15 @@ from spire_reactor.ingest.desk_pull import (
     summarize,
 )
 from spire_reactor.ingest.ercot_grid import load_grid_snapshot
-from spire_reactor.ingest.public_feeds import DEFAULT_LAT, DEFAULT_LON, fetch_radar_overlay
+from spire_reactor.ingest.public_feeds import (
+    DEFAULT_LAT,
+    DEFAULT_LON,
+    RADAR_STALE_MINUTES,
+    RADAR_VIEW_LAT,
+    RADAR_VIEW_LON,
+    RADAR_VIEW_ZOOM,
+    fetch_radar_overlay,
+)
 from spire_reactor.model.ollama_desk import ask_desk, ollama_model, probe_ollama
 from spire_reactor.tags.derived import (
     houston_north_spread,
@@ -41,7 +49,7 @@ from spire_reactor.tags.schema import (
     utc_now,
     weather_site,
 )
-from spire_reactor.tags.staleness import evaluate_all
+from spire_reactor.tags.staleness import evaluate_all, freshness_word
 from spire_reactor.tags.store import get_store
 
 from dashboard.setup_stage import render_integration_status_strip
@@ -175,14 +183,15 @@ def _card_html(
     subtitle: str = "",
     meta: str = "",
 ) -> str:
-    sub = html.escape(subtitle) if subtitle else "&nbsp;"
-    meta_text = html.escape(meta) if meta else "&nbsp;"
+    sub = f'<div class="desk-card-sub">{html.escape(subtitle)}</div>' if subtitle else ""
+    meta_text = html.escape(meta) if meta else ""
+    meta_html = f'<div class="desk-card-meta">{meta_text}</div>' if meta_text else ""
     return (
         '<div class="desk-card">'
         f'<div class="desk-card-title">{html.escape(title)}</div>'
-        f'<div class="desk-card-sub">{sub}</div>'
+        f"{sub}"
         f'<div class="desk-card-value">{html.escape(value)}</div>'
-        f'<div class="desk-card-meta">{meta_text}</div>'
+        f"{meta_html}"
         "</div>"
     )
 
@@ -224,16 +233,7 @@ def _freshness_kind(freshness: str) -> str:
 
 
 def _freshness_word(row: dict[str, Any]) -> str:
-    freshness = str(row.get("freshness") or "unavailable")
-    if freshness == "live":
-        return "live"
-    if freshness == "synthetic":
-        return "synthetic"
-    if freshness == "not_connected":
-        return "not connected"
-    if freshness in {"amber", "red"} and row.get("age_label"):
-        return str(row["age_label"])
-    return "unavailable"
+    return freshness_word(row)
 
 
 def _feed_chip_html(row: dict[str, Any]) -> str:
@@ -250,8 +250,9 @@ def _feed_chip_html(row: dict[str, Any]) -> str:
         as_of = as_of.rsplit(" ", 1)[0] + " CT"
     age = str(row.get("age_label") or "").strip()
     detail = ""
-    if as_of and row.get("freshness") not in {"not_connected", "unavailable"}:
-        if row.get("freshness") == "live" and age:
+    freshness = row.get("freshness")
+    if as_of and freshness not in {"not_connected", "unavailable"}:
+        if age and not row.get("daily"):
             detail = f'<span class="chip-asof">{html.escape(as_of)} · {html.escape(age)}</span>'
         else:
             detail = f'<span class="chip-asof">{html.escape(as_of)}</span>'
@@ -287,14 +288,39 @@ def _ollama_status() -> dict[str, Any]:
     return cached
 
 
+def _last_good_sample(store: Any, spec: Any, state: str, quality: str) -> Any:
+    """Return the stored sample, including after a failed refresh. None only if there is none."""
+    if state == "not_connected":
+        return None
+    sample = store.latest(spec.tag, quality=quality)
+    if sample is None or sample.value is None:
+        return None
+    if state in {"ok", "stale", "synthetic"}:
+        return sample
+    if state == "unavailable":
+        return sample
+    return None
+
+
+def _eia_subtitle(sample: Any, health: dict[str, Any], state: str) -> str:
+    retained = state == "stale" or bool(health.get("retained")) or "refresh failed" in str(health.get("message") or "")
+    if state == "unavailable" and sample is not None:
+        retained = True
+    if sample is None or getattr(sample, "value", None) is None:
+        return "EIA daily"
+    if retained:
+        return f"EIA daily · {_period_short(sample.ts_utc)} · refresh failed, showing last good"
+    return "EIA daily"
+
+
 def _spec_card_html(spec: Any) -> str:
     store = get_store()
     health = store.health_for(spec.source) or {}
     state = str(health.get("state") or "unavailable")
     quality = QUALITY_SYNTHETIC if state == "synthetic" else "good"
-    sample = None if state in {"unavailable", "not_connected"} else store.latest(spec.tag, quality=quality)
+    sample = _last_good_sample(store, spec, state, quality)
     title = _tile_label(spec)
-    subtitle = "EIA daily" if spec.source == "eia" else ""
+    subtitle = _eia_subtitle(sample, health, state) if spec.source == "eia" else ""
     if sample is None or sample.value is None:
         return _card_html(title=title, value="—", subtitle=subtitle, meta="unavailable")
     prefix = "SYNTHETIC " if sample.quality == QUALITY_SYNTHETIC else ""
@@ -308,25 +334,73 @@ def _spec_card_html(spec: Any) -> str:
     )
 
 
-def _radar_as_of_caption(radar: dict[str, Any]) -> str:
+def _radar_moment(radar: dict[str, Any]) -> datetime | None:
     raw = radar.get("observed_at")
-    moment = None
-    if raw:
-        try:
-            moment = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        except ValueError:
-            moment = None
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _radar_status_html(radar: dict[str, Any], *, show: bool) -> str:
+    if not show:
+        return '<p class="radar-status">Radar overlay off</p>'
+    if not radar.get("ok"):
+        err = str(radar.get("error") or "source unavailable")
+        return f'<p class="radar-status is-bad">Radar unavailable · {html.escape(err)}</p>'
+    source = str(radar.get("source") or "")
+    if source == "rainviewer":
+        source_name = "RainViewer"
+    elif source == "iem-nexrad":
+        source_name = "IEM NEXRAD"
+    else:
+        source_name = source or "radar"
+    moment = _radar_moment(radar)
+    as_of = None
+    age_min = None
     if moment is not None:
-        local = moment.astimezone(desk_timezone())
-        return f"radar as of {local.strftime('%H:%M')}"
-    if radar.get("source") == "iem-nexrad":
-        return "radar as of latest IEM NEXRAD"
-    return "radar as of unknown time"
+        as_of = moment.astimezone(desk_timezone()).strftime("%H:%M CT")
+        age_min = max(0, int((utc_now() - moment.astimezone(timezone.utc)).total_seconds() // 60))
+    precip = radar.get("precip_in_view")
+    if precip is True:
+        precip_text = "precipitation in view"
+    elif precip is False:
+        precip_text = "no precipitation in view"
+    else:
+        precip_text = None
+    stale = age_min is not None and age_min > RADAR_STALE_MINUTES
+    parts = ["Radar delayed" if stale else "Radar active", source_name]
+    if as_of:
+        parts.append(f"as of {as_of}")
+    elif source == "iem-nexrad":
+        parts.append("as of latest composite")
+    if stale and age_min is not None:
+        parts.append(f"{age_min} min old")
+    if precip_text:
+        parts.append(precip_text)
+    klass = "radar-status is-amber" if stale else "radar-status"
+    return f'<p class="{klass}">{html.escape(" · ".join(parts))}</p>'
 
 
-def _weather_radar_map(*, height: int = 260) -> None:
-    """Houston/ERCOT weather map with a live public radar overlay. Hidden on fetch failure."""
-    show = st.checkbox("Radar overlay", value=True, key="wx_radar_overlay")
+def _radar_legend_html() -> str:
+    return (
+        '<div class="radar-legend">'
+        "<span>Light</span>"
+        '<span class="radar-legend-bar" role="img" aria-label="Radar intensity from light to heavy"></span>'
+        "<span>Heavy</span>"
+        "</div>"
+    )
+
+
+def _weather_radar_map(*, height: int = 320) -> None:
+    """ERCOT/Houston map. The overlay checkbox stays; a clear frame still gets a status line."""
+    title_col, toggle_col = st.columns([1.35, 1], gap="small")
+    with title_col:
+        st.markdown('<div class="panel-title">Radar</div>', unsafe_allow_html=True)
+    with toggle_col:
+        show = st.checkbox("Radar overlay", value=True, key="wx_radar_overlay")
     radar: dict[str, Any] = fetch_radar_overlay() if show else {}
     layers: list[dict[str, Any]] = []
     if show and radar.get("ok") and radar.get("tile_url"):
@@ -335,7 +409,7 @@ def _weather_radar_map(*, height: int = 260) -> None:
                 "sourcetype": "raster",
                 "source": [str(radar["tile_url"])],
                 "below": "traces",
-                "opacity": 0.65,
+                "opacity": 0.8,
             }
         )
     site = weather_site()
@@ -344,7 +418,7 @@ def _weather_radar_map(*, height: int = 260) -> None:
             lat=[DEFAULT_LAT],
             lon=[DEFAULT_LON],
             mode="markers",
-            marker={"size": 11, "color": "#0a0a0a"},
+            marker={"size": 12, "color": "#0a0a0a"},
             text=[site],
             hoverinfo="text",
             showlegend=False,
@@ -353,8 +427,8 @@ def _weather_radar_map(*, height: int = 260) -> None:
     fig.update_layout(
         mapbox={
             "style": "open-street-map",
-            "center": {"lat": DEFAULT_LAT, "lon": DEFAULT_LON},
-            "zoom": 6,
+            "center": {"lat": RADAR_VIEW_LAT, "lon": RADAR_VIEW_LON},
+            "zoom": RADAR_VIEW_ZOOM,
             "layers": layers,
         },
         margin={"l": 0, "r": 0, "t": 0, "b": 0},
@@ -362,28 +436,28 @@ def _weather_radar_map(*, height: int = 260) -> None:
         paper_bgcolor="rgba(0,0,0,0)",
     )
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-    if not show:
-        return
-    if radar.get("ok") and layers:
-        st.caption(_radar_as_of_caption(radar))
-    else:
-        st.caption(f"Radar unavailable: {radar.get('error') or 'source unavailable'}")
+    st.markdown(_radar_status_html(radar, show=show), unsafe_allow_html=True)
+    if show and radar.get("ok"):
+        st.markdown(_radar_legend_html(), unsafe_allow_html=True)
 
 
 def _eia_history_chart(spec: Any) -> None:
     store = get_store()
     health = store.health_for(spec.source) or {}
     state = str(health.get("state") or "unavailable")
-    if state in {"unavailable", "not_connected"}:
+    if state == "not_connected":
         return
     quality = QUALITY_SYNTHETIC if state == "synthetic" else "good"
     points = store.series(spec.tag, utc_now() - timedelta(days=90), utc_now(), quality=quality)
+    if state == "unavailable" and len(points) < 2:
+        return
     if len(points) < 2:
         st.caption("Not enough EIA history to chart yet.")
         return
     frame = pd.DataFrame(
         {
-            "period": pd.to_datetime([point.ts_utc for point in points], utc=True),
+            # Naive dates so the axis shows the EIA period, not a shifted local clock.
+            "period": pd.to_datetime([format_period_date(point.ts_utc) for point in points]),
             "USD/MMBtu": [point.value for point in points],
         }
     )
@@ -483,14 +557,14 @@ def _count_threshold_crossings(values: list[float], threshold: float = LMP_THRES
     return count
 
 
-def _lmp_threshold_chart() -> None:
+def _lmp_threshold_chart(*, height: int = 352) -> None:
     store = get_store()
     quality = QUALITY_SYNTHETIC if store.mode() == "synthetic" else "good"
     tag = ercot_lmp_tag("HB_HOUSTON")
     end = utc_now()
     start = end - timedelta(hours=LMP_CHART_HOURS)
     points = [row for row in store.series(tag, start, end, quality=quality) if row.value is not None]
-    st.markdown("**Houston LMP**")
+    st.markdown('<div class="panel-title">Houston LMP</div>', unsafe_allow_html=True)
     if len(points) < 2:
         st.caption("Not enough Houston LMP samples in the last 24 hours for a chart.")
         return
@@ -515,7 +589,7 @@ def _lmp_threshold_chart() -> None:
     chart.update_xaxes(tickformat="%H:%M", nticks=8, title="", showgrid=False, ticks="outside")
     chart.update_yaxes(title="USD/MWh", gridcolor="#e5e7eb", zeroline=False, ticks="outside")
     chart.update_layout(
-        height=220,
+        height=height,
         margin=dict(l=8, r=8, t=16, b=8),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -526,10 +600,38 @@ def _lmp_threshold_chart() -> None:
     crossings = _count_threshold_crossings([float(point.value) for point in points])
     first = _clock(points[0].ts_utc)
     last = _clock(points[-1].ts_utc)
-    st.caption(
+    st.markdown(
+        '<p class="panel-note">'
         f"$100/MWh threshold line · {crossings} crossing"
-        f"{'' if crossings == 1 else 's'} in this window · {first}–{last}"
+        f"{'' if crossings == 1 else 's'} in this window · {html.escape(first)}–{html.escape(last)}"
+        "</p>",
+        unsafe_allow_html=True,
     )
+
+
+def _status_chip(name: str, kind: str, state: str, detail: str = "") -> str:
+    extra = f'<span class="chip-asof">{html.escape(detail)}</span>' if detail else ""
+    return (
+        f'<span class="desk-chip desk-badge {kind}">'
+        f'<span class="chip-name">{html.escape(name)}</span> '
+        f'<span class="chip-state">{html.escape(state)}</span>'
+        f"{extra}"
+        "</span>"
+    )
+
+
+def _grid_age(observed: Any) -> tuple[str, str, str]:
+    """Badge class, live/stale word, and clock for one ERCOT grid reading."""
+    if not isinstance(observed, datetime):
+        return "badge-red", "unavailable", ""
+    moment = observed if observed.tzinfo is not None else observed.replace(tzinfo=timezone.utc)
+    age = (utc_now() - moment.astimezone(timezone.utc)).total_seconds()
+    as_of = _clock(moment)
+    if age > 60 * 60:
+        return "badge-red", "stale", as_of
+    if age > 15 * 60:
+        return "badge-amber", "stale", as_of
+    return "badge-green", "live", as_of
 
 
 def _grid_pills_html() -> str:
@@ -548,65 +650,43 @@ def _grid_pills_html() -> str:
     if observed is None:
         times = [row.ts_utc for row in (prc_sample, eea_sample) if row is not None]
         observed = max(times) if times else None
-    title = str(snapshot.get("title") or snapshot.get("state_name") or "").strip()
-    have_values = prc is not None or eea is not None
-    if snapshot.get("ok") is False and not have_values:
-        reason = str(snapshot.get("reason") or snapshot.get("message") or "no public PRC/EEA reading yet").strip()
-        return (
-            '<span class="desk-chip desk-badge badge-muted grid-pill">'
-            '<span class="chip-name">Grid</span> '
-            '<span class="chip-state">unavailable</span>'
-            f'<span class="chip-asof">{html.escape(reason)}</span>'
-            "</span>"
-        )
-    if not have_values and not snapshot.get("ok"):
-        reason = str(snapshot.get("reason") or snapshot.get("message") or "no public PRC/EEA reading yet").strip()
-        return (
-            '<span class="desk-chip desk-badge badge-muted grid-pill">'
-            '<span class="chip-name">Grid</span> '
-            '<span class="chip-state">unavailable</span>'
-            f'<span class="chip-asof">{html.escape(reason)}</span>'
-            "</span>"
-        )
-    as_of = _clock(observed).replace(" CT", "") if observed is not None else ""
-    prc_text = f"{float(prc):,.0f} MW" if isinstance(prc, (int, float)) else "—"
+    age_kind, age_word, as_of = _grid_age(observed) if observed is not None else ("badge-red", "unavailable", "")
+    if isinstance(prc, (int, float)):
+        prc_detail = f"{float(prc):,.0f} MW"
+        if as_of:
+            prc_detail = f"{prc_detail} · {as_of}"
+        if observed is None:
+            prc_chip = _status_chip("PRC", "badge-amber", "stale", prc_detail)
+        else:
+            prc_chip = _status_chip("PRC", age_kind, age_word, prc_detail)
+    else:
+        prc_chip = _status_chip("PRC", "badge-red", "unavailable")
     try:
         level = int(eea) if eea is not None else None
     except (TypeError, ValueError):
         level = None
-    if not title:
-        if level is None:
-            title = "unavailable"
-        elif level <= 0:
-            title = "Normal Conditions"
-        else:
-            title = f"EEA {level}"
+    title = str(snapshot.get("title") or snapshot.get("state_name") or "").strip()
     if level is None:
-        eea_kind = "badge-muted"
+        condition = ""
     elif level <= 0:
-        eea_kind = "badge-green"
-    elif level == 1:
-        eea_kind = "badge-amber"
+        condition = "Normal"
+    elif title and title not in {"Normal Conditions", "unavailable"}:
+        condition = title
     else:
-        eea_kind = "badge-red"
-    eea_detail = f"EEA {level}" if level is not None else ""
-    as_of_html = f'<span class="chip-asof">{html.escape(as_of)} CT</span>' if as_of else ""
-    eea_extra = f'<span class="chip-asof">{html.escape(eea_detail)}</span>' if eea_detail else ""
-    prc_pill = (
-        '<span class="desk-chip desk-badge badge-green grid-pill">'
-        '<span class="chip-name">PRC</span> '
-        f'<span class="chip-state">{html.escape(prc_text)}</span>'
-        f"{as_of_html}"
-        "</span>"
-    )
-    eea_pill = (
-        f'<span class="desk-chip desk-badge {eea_kind} grid-pill">'
-        '<span class="chip-name">EEA</span> '
-        f'<span class="chip-state">{html.escape(title)}</span>'
-        f"{eea_extra}"
-        "</span>"
-    )
-    return prc_pill + eea_pill
+        condition = f"EEA {level}"
+    if level is None:
+        eea_chip = _status_chip("EEA", "badge-red", "unavailable")
+    elif level >= 2:
+        detail = as_of
+        eea_chip = _status_chip("EEA", "badge-red", condition, detail)
+    elif age_word == "stale":
+        detail = f"{condition} · {as_of}" if as_of else condition
+        eea_chip = _status_chip("EEA", age_kind, "stale", detail)
+    elif level == 1:
+        eea_chip = _status_chip("EEA", "badge-amber", condition, as_of)
+    else:
+        eea_chip = _status_chip("EEA", "badge-green", "live", f"{condition} · {as_of}" if as_of else condition)
+    return prc_chip + eea_chip
 
 
 def _desk_footer() -> None:
@@ -620,14 +700,18 @@ def _desk_fragment() -> None:
     if store.mode() == "synthetic":
         st.warning("SYNTHETIC — offline sample, not a measurement. Refresh live feeds to clear it.")
 
-    feeds = "".join(_feed_chip_html(row) for row in evaluate_all(store=store))
+    by_source = {str(row.get("source")): row for row in evaluate_all(store=store)}
+    feed_order = ("open-meteo", "ercot", "eia")
+    chips = "".join(_feed_chip_html(by_source[source]) for source in feed_order if source in by_source)
+    chips += _grid_pills_html()
+    if "pjm" in by_source:
+        chips += _feed_chip_html(by_source["pjm"])
     fetched = store.fetched_at()
     clock = _clock(utc_now())
     pulled = _clock(fetched) if fetched else "not yet"
     st.markdown(
-        '<div class="desk-bar">'
-        f'<div class="desk-bar-row">{feeds}</div>'
-        f'<div class="desk-bar-row desk-bar-grid">{_grid_pills_html()}'
+        '<div class="desk-bar"><div class="desk-bar-row">'
+        f"{chips}"
         f'<span class="desk-bar-clock">{html.escape(clock)} · pulled {html.escape(pulled)}</span>'
         "</div></div>",
         unsafe_allow_html=True,
@@ -645,13 +729,13 @@ def _desk_fragment() -> None:
     if hubs:
         _card_row([_spec_card_html(spec) for spec in hubs], min(4, len(hubs)))
 
-    left, right = st.columns([1.55, 1], gap="small")
+    _card_row(_gas_cards_html(), 3)
+
+    left, right = st.columns([1.15, 1], gap="small")
     with left:
-        _card_row(_gas_cards_html(), 3)
-        _lmp_threshold_chart()
+        _lmp_threshold_chart(height=352)
     with right:
-        st.markdown('<div class="radar-head">Radar</div>', unsafe_allow_html=True)
-        _weather_radar_map(height=300)
+        _weather_radar_map(height=320)
     _desk_footer()
 
     eia_specs = grouped.get("eia") or []
@@ -884,7 +968,6 @@ def render_cockpit() -> None:
             st.session_state.pop("ollama_probe", None)
             st.rerun()
         render_integration_status_strip()
-        st.caption("Times in CT.")
 
     _desk_fragment()
     _model_panel()
