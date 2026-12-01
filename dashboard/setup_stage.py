@@ -78,30 +78,24 @@ def _status_dot(ok: bool | None, skipped: bool = False, phase2: bool = False) ->
 
 
 def _feed_chip(row: dict[str, Any]) -> str:
+    from spire_reactor.tags.staleness import freshness_word
+
     freshness = str(row.get("freshness") or "unavailable")
     if freshness == "live":
         klass, mark = "feed-ok", "●"
     elif freshness in {"synthetic", "amber"}:
         klass, mark = "feed-synth", "●"
+    elif freshness == "red" and row.get("as_of") is not None:
+        klass, mark = "feed-bad", "●"
     elif freshness == "not_connected":
         klass, mark = "feed-muted", "○"
     else:
         klass, mark = "feed-bad", "●"
-    word = {
-        "live": "live",
-        "synthetic": "synthetic",
-        "not_connected": "not connected",
-        "unavailable": "unavailable",
-    }.get(freshness, freshness)
+    word = freshness_word(row)
     as_of = str(row.get("as_of_label") or "").strip()
-    age = str(row.get("age_label") or "").strip()
     parts: list[str] = [word]
     if as_of and freshness not in {"not_connected", "unavailable"}:
-        parts.append(f"as of {as_of}")
-    if age and freshness in {"live", "synthetic"}:
-        parts.append(age)
-    elif age and freshness in {"amber", "red"} and word != age:
-        parts.append(age)
+        parts.append(as_of)
     name = html.escape(str(row.get("name") or row.get("source") or ""))
     detail = html.escape(" · ".join(parts))
     return (

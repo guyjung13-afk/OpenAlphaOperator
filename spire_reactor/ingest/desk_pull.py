@@ -155,6 +155,44 @@ def _eia_feed(api_key: str) -> dict[str, Any]:
     return {"source": "eia", "ok": ok, "state": state, "message": message, "samples": samples}
 
 
+def _source_has_good_samples(source: str) -> bool:
+    """True when this source already has a good sample the desk can keep showing."""
+    store = get_store()
+    for spec in catalog().values():
+        if spec.source != source:
+            continue
+        sample = store.latest(spec.tag, quality=QUALITY_GOOD)
+        if sample is not None and sample.value is not None:
+            return True
+    return False
+
+
+def _retain_last_good(feed: dict[str, Any]) -> dict[str, Any]:
+    """
+    A failed refresh must not blank a source that already has good samples.
+
+    Health becomes ``stale`` and the previous points stay in the store.
+    Unavailable is reserved for a source that has never stored a good sample.
+    ``not_connected`` (no key) stays not connected.
+    """
+    state = str(feed.get("state") or "unavailable")
+    if feed.get("ok") or state in {"ok", "synthetic", "not_connected"}:
+        return feed
+    source = str(feed.get("source") or "")
+    if not source or not _source_has_good_samples(source):
+        return feed
+    kept = dict(feed)
+    kept["state"] = "stale"
+    kept["ok"] = False
+    kept["retained"] = True
+    prior = str(feed.get("message") or "").strip()
+    kept["message"] = "refresh failed, showing last good"
+    if prior:
+        kept["error"] = prior
+    kept["samples"] = []
+    return kept
+
+
 def _samples_from(feed: dict[str, Any]) -> list[TagSample]:
     if not feed.get("ok") and feed.get("state") != "synthetic":
         return []
@@ -182,6 +220,8 @@ def _samples_from(feed: dict[str, Any]) -> list[TagSample]:
 def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     store = get_store()
     fetched = utc_now()
+    if mode != "synthetic":
+        feeds = [_retain_last_good(feed) for feed in feeds]
     health = [
         {
             "source": feed["source"],
@@ -215,7 +255,15 @@ def summarize() -> dict[str, Any]:
     for spec in catalog().values():
         health = store.health_for(spec.source) or {}
         state = str(health.get("state") or "unavailable")
-        sample = store.latest(spec.tag, quality=quality) if state in {"ok", "synthetic"} else None
+        sample = None
+        if state in {"ok", "synthetic", "stale"}:
+            sample = store.latest(spec.tag, quality=quality)
+        elif state == "unavailable" and quality == QUALITY_GOOD:
+            # Health can still say unavailable from an older pull. Serve the points.
+            found = store.latest(spec.tag, quality=quality)
+            if found is not None and found.value is not None:
+                sample = found
+                state = "stale"
         latest.append(
             {
                 "tag": spec.tag,

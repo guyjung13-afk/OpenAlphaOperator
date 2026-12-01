@@ -57,6 +57,20 @@ def business_days_after(start: datetime, end: datetime) -> int:
     return counted
 
 
+def freshness_word(row: dict[str, Any]) -> str:
+    """Operator word for a feed chip: live, stale, unavailable, or not connected."""
+    freshness = str(row.get("freshness") or "unavailable")
+    if freshness == "live":
+        return "live"
+    if freshness == "synthetic":
+        return "synthetic"
+    if freshness == "not_connected":
+        return "not connected"
+    if freshness in {"amber", "red"} and row.get("as_of") is not None:
+        return "stale"
+    return "unavailable"
+
+
 def format_age(seconds: float | None, *, daily: bool = False) -> str:
     if seconds is None:
         return ""
@@ -154,8 +168,10 @@ def evaluate_source(
     raw_state = str(health.get("state") or "unavailable")
     names = {src: name for name, src in FEED_ORDER}
     name = names.get(source, source)
+    retained = bool(health.get("retained")) or raw_state == "stale"
+    message = str(health.get("message") or "")
 
-    if source == "pjm" and raw_state not in {"ok", "synthetic"}:
+    if source == "pjm" and raw_state not in {"ok", "synthetic", "stale"}:
         return {
             "source": source,
             "name": name,
@@ -165,22 +181,19 @@ def evaluate_source(
             "age_seconds": None,
             "age_label": "",
             "daily": False,
-        }
-    if raw_state == "unavailable":
-        return {
-            "source": source,
-            "name": name,
-            "freshness": "unavailable",
-            "as_of": None,
-            "as_of_label": "",
-            "age_seconds": None,
-            "age_label": "",
-            "daily": source == "eia",
+            "retained": False,
+            "message": message,
         }
     quality = QUALITY_SYNTHETIC if raw_state == "synthetic" else QUALITY_GOOD
     as_of = as_of_for_source(store, source, quality=quality)
     daily = source == "eia"
-    if as_of is None:
+    if raw_state == "unavailable" and as_of is not None:
+        # An older pull marked the feed down without deleting the samples.
+        raw_state = "stale"
+        retained = True
+        if "refresh failed" not in message:
+            message = "refresh failed, showing last good"
+    if raw_state == "unavailable" or as_of is None:
         return {
             "source": source,
             "name": name,
@@ -190,11 +203,16 @@ def evaluate_source(
             "age_seconds": None,
             "age_label": "",
             "daily": daily,
+            "retained": False,
+            "message": message,
         }
     if raw_state == "synthetic":
         freshness, age = "synthetic", (now - as_of.astimezone(timezone.utc)).total_seconds()
     else:
         freshness, age = _cutoffs_for(source, as_of, now)
+        # A failed refresh is not live, even when the last sample is still inside the live window.
+        if raw_state == "stale" and freshness == "live":
+            freshness = "amber"
     return {
         "source": source,
         "name": name,
@@ -204,6 +222,8 @@ def evaluate_source(
         "age_seconds": age,
         "age_label": format_age(age, daily=daily),
         "daily": daily,
+        "retained": retained or raw_state == "stale",
+        "message": message,
     }
 
 

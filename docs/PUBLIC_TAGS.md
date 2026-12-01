@@ -34,14 +34,14 @@ stored.
 - EIA daily points use the series period date. The stored instant is
   `00:00:00Z` on that date, and the desk shows the date, not a shifted clock time.
 - ERCOT dashboard timestamps are the interval ending, converted to UTC.
-- A missing or failed source writes no number. The desk shows `source unavailable`.
+- A failed refresh keeps the last good samples and marks that feed stale, with the sample's real as-of time. The desk shows unavailable only when that source has never stored a good sample.
 
 ## Quality
 
 | Quality | Meaning |
 | --- | --- |
 | `good` | Value returned by the public feed |
-| `unavailable` | Feed missing, blocked, or empty. Value is null |
+| `unavailable` | This source has never stored a good sample. Value is null |
 | `synthetic` | Offline sample from the Synthetic button. Labeled in the UI and excluded from model queries |
 
 ## Query tools
