@@ -197,12 +197,12 @@ def _card_html(
 
 
 def _card_row_html(cards: list[str]) -> str:
-    """One shared grid. Callers do not pick a column count, so a 3-card row cannot stretch."""
+    """One wrapping row. Each card is the fixed width in .desk-card, so nothing pads the row out."""
     return f'<div class="desk-row">{"".join(cards)}</div>'
 
 
 def _card_row(cards: list[str], columns: int | None = None) -> None:
-    del columns  # width is .desk-row, not the old per-row count
+    del columns  # width is the fixed .desk-card size, not a column count
     st.markdown(_card_row_html(cards), unsafe_allow_html=True)
 
 
