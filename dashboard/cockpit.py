@@ -24,6 +24,7 @@ from spire_reactor.ingest.ercot_grid import load_grid_snapshot
 from spire_reactor.ingest.public_feeds import (
     DEFAULT_LAT,
     DEFAULT_LON,
+    RADAR_MAP_HEIGHT_PX,
     RADAR_STALE_MINUTES,
     RADAR_VIEW_LAT,
     RADAR_VIEW_LON,
@@ -394,7 +395,7 @@ def _radar_legend_html() -> str:
     )
 
 
-def _weather_radar_map(*, height: int = 320) -> None:
+def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX) -> None:
     """ERCOT/Houston map. The overlay checkbox stays; a clear frame still gets a status line."""
     title_col, toggle_col = st.columns([1.35, 1], gap="small")
     with title_col:
@@ -735,7 +736,7 @@ def _desk_fragment() -> None:
     with left:
         _lmp_threshold_chart(height=352)
     with right:
-        _weather_radar_map(height=320)
+        _weather_radar_map(height=RADAR_MAP_HEIGHT_PX)
     _desk_footer()
 
     eia_specs = grouped.get("eia") or []

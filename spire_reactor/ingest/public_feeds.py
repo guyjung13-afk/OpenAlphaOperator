@@ -82,10 +82,14 @@ IEM_NEXRAD_TILE_URL = os.getenv(
 _RADAR_CACHE_TTL = float(os.getenv("RADAR_CACHE_SECONDS", "300"))
 _radar_cache: dict[str, Any] = {"expires_at": 0.0, "result": None}
 # Desk map: ERCOT load centers, with Houston in the southeast of the frame.
+# Plotly mapbox raster layers use 256px XYZ tiles (see plotly.js mapbox tileSize).
+# The status line must sample that same frame, not a different zoom or a two-point probe.
 RADAR_VIEW_LAT = 30.9
 RADAR_VIEW_LON = -97.5
 RADAR_VIEW_ZOOM = 5.5
-_RADAR_TILE_ZOOM = 6
+RADAR_MAP_WIDTH_PX = 720
+RADAR_MAP_HEIGHT_PX = 320
+_RADAR_TILE_PX = 256
 # Visible RainViewer echoes. Faint smoothing fringes stay under this alpha.
 _RADAR_ECHO_ALPHA = 80
 _RADAR_ECHO_PIXELS = 40
@@ -261,10 +265,67 @@ def _slippy_tile(lat: float, lon: float, zoom: int) -> tuple[int, int]:
     """XYZ tile that contains this lat/lon. Zoom is an integer tile level."""
     scale = 2**zoom
     x = int((float(lon) + 180.0) / 360.0 * scale)
-    lat_rad = math.radians(float(lat))
+    lat_rad = math.radians(max(-85.0, min(85.0, float(lat))))
     y = int((1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * scale)
     limit = scale - 1
     return max(0, min(limit, x)), max(0, min(limit, y))
+
+
+def _radar_probe_zoom(zoom: float | None = None) -> int:
+    """Integer XYZ zoom the desk overlay is drawn from."""
+    level = RADAR_VIEW_ZOOM if zoom is None else float(zoom)
+    return max(0, min(18, int(round(level))))
+
+
+def _project_px(lat: float, lon: float, zoom: float) -> tuple[float, float]:
+    scale = _RADAR_TILE_PX * (2.0**float(zoom))
+    x = (float(lon) + 180.0) / 360.0 * scale
+    lat_rad = math.radians(max(-85.0, min(85.0, float(lat))))
+    y = (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * scale
+    return x, y
+
+
+def _unproject_px(x: float, y: float, zoom: float) -> tuple[float, float]:
+    scale = _RADAR_TILE_PX * (2.0**float(zoom))
+    lon = x / scale * 360.0 - 180.0
+    merc = math.pi - 2.0 * math.pi * y / scale
+    lat = math.degrees(math.atan(math.sinh(merc)))
+    return lat, lon
+
+
+def radar_viewport_tiles(
+    *,
+    center_lat: float = RADAR_VIEW_LAT,
+    center_lon: float = RADAR_VIEW_LON,
+    zoom: float = RADAR_VIEW_ZOOM,
+    width_px: float = RADAR_MAP_WIDTH_PX,
+    height_px: float = RADAR_MAP_HEIGHT_PX,
+) -> list[tuple[int, int]]:
+    """
+    XYZ tiles covering the desk map frame.
+
+    The frame is the same center, zoom, and pixel size the overlay is drawn at.
+    Sampling a different zoom, or only Houston and the center, makes the status
+    line disagree with the picture.
+    """
+    tile_zoom = _radar_probe_zoom(zoom)
+    cx, cy = _project_px(center_lat, center_lon, zoom)
+    half_w = max(1.0, float(width_px)) / 2.0
+    half_h = max(1.0, float(height_px)) / 2.0
+    lat_n, lon_w = _unproject_px(cx - half_w, cy - half_h, zoom)
+    lat_s, lon_e = _unproject_px(cx + half_w, cy + half_h, zoom)
+    x0, y0 = _slippy_tile(lat_n, lon_w, tile_zoom)
+    x1, y1 = _slippy_tile(lat_s, lon_e, tile_zoom)
+    tiles = [
+        (x, y)
+        for x in range(min(x0, x1), max(x0, x1) + 1)
+        for y in range(min(y0, y1), max(y0, y1) + 1)
+    ]
+    # Houston sits in the southeast of this frame and must be part of "in view".
+    houston = _slippy_tile(DEFAULT_LAT, DEFAULT_LON, tile_zoom)
+    if houston not in tiles:
+        tiles.append(houston)
+    return tiles
 
 
 def _png_has_echo(data: bytes) -> Optional[bool]:
@@ -286,26 +347,20 @@ def _png_has_echo(data: bytes) -> Optional[bool]:
 
 def _precip_in_view(client: httpx.Client, tile_url: str) -> Optional[bool]:
     """
-    True when a sampled radar tile has an echo, False when the samples are clear.
+    True when the desk map frame has an echo, False when that frame is clear.
 
-    Checks the Houston tile and the desk-map center tile (two fetches). None
-    means the tiles could not be read, so the desk must not guess.
+    Samples every XYZ tile in the overlay's viewport at the overlay zoom.
+    None means those tiles could not be read, so the desk must not guess.
     """
     if "{z}" not in tile_url or "{x}" not in tile_url or "{y}" not in tile_url:
         return None
-    spots = ((DEFAULT_LAT, DEFAULT_LON), (RADAR_VIEW_LAT, RADAR_VIEW_LON))
-    seen: set[tuple[int, int]] = set()
+    tile_zoom = _radar_probe_zoom()
     checked = False
     echo = False
     headers = {**_HTTP_HEADERS, "Accept": "image/png,image/*,*/*"}
-    for lat, lon in spots:
-        tile = _slippy_tile(lat, lon, _RADAR_TILE_ZOOM)
-        if tile in seen:
-            continue
-        seen.add(tile)
-        x, y = tile
+    for x, y in radar_viewport_tiles():
         url = (
-            tile_url.replace("{z}", str(_RADAR_TILE_ZOOM))
+            tile_url.replace("{z}", str(tile_zoom))
             .replace("{x}", str(x))
             .replace("{y}", str(y))
         )
