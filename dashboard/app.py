@@ -150,18 +150,21 @@ st.markdown(
         border-top: 1px solid #e5e7eb;
     }
     .desk-row {
-        display: grid;
+        --desk-card-width: 240px;
+        display: flex;
+        flex-wrap: wrap;
         gap: 12px;
         margin: 0;
         align-items: stretch;
     }
-    .desk-row-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .desk-row-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .desk-card {
         background: #ffffff;
         border: 1px solid #d1d5db;
         border-radius: 4px;
         padding: 12px 14px 10px 14px;
+        width: var(--desk-card-width);
+        flex: 0 0 var(--desk-card-width);
+        max-width: 100%;
         min-height: 132px;
         height: 100%;
         display: flex;

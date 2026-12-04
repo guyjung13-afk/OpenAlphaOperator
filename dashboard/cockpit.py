@@ -197,11 +197,14 @@ def _card_html(
     )
 
 
-def _card_row(cards: list[str], columns: int) -> None:
-    st.markdown(
-        f'<div class="desk-row desk-row-{columns}">{"".join(cards)}</div>',
-        unsafe_allow_html=True,
-    )
+def _card_row_html(cards: list[str]) -> str:
+    """One wrapping row. Each card is the fixed width in .desk-card, so nothing pads the row out."""
+    return f'<div class="desk-row">{"".join(cards)}</div>'
+
+
+def _card_row(cards: list[str], columns: int | None = None) -> None:
+    del columns  # width is the fixed .desk-card size, not a column count
+    st.markdown(_card_row_html(cards), unsafe_allow_html=True)
 
 
 def _prior_and_ago(store: Any, tag: str, sample: Any, *, quality: str, cadence: str) -> tuple[Any, Any]:
