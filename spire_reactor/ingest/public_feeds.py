@@ -80,14 +80,14 @@ IEM_NEXRAD_TILE_URL = os.getenv(
     "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png",
 )
 _RADAR_CACHE_TTL = float(os.getenv("RADAR_CACHE_SECONDS", "300"))
-_radar_cache: dict[str, Any] = {"expires_at": 0.0, "result": None}
-# Desk map: ERCOT load centers, with Houston in the southeast of the frame.
-# Plotly mapbox raster layers use 256px XYZ tiles (see plotly.js mapbox tileSize).
-# The status line must sample that same frame, not a different zoom or a two-point probe.
+# frame is the tile manifest. precip is keyed by the map width it was sampled at.
+_radar_cache: dict[str, Any] = {"expires_at": 0.0, "frame": None, "precip": {}}
+# Desk map: ERCOT load centers. Plotly mapbox raster layers use 256px XYZ tiles.
+# The status line samples the same center, zoom, and pixel size the overlay draws.
+# Width is the live map column. There is no fixed stand-in width.
 RADAR_VIEW_LAT = 30.9
 RADAR_VIEW_LON = -97.5
 RADAR_VIEW_ZOOM = 5.5
-RADAR_MAP_WIDTH_PX = 720
 RADAR_MAP_HEIGHT_PX = 320
 _RADAR_TILE_PX = 256
 # Visible RainViewer echoes. Faint smoothing fringes stay under this alpha.
@@ -298,34 +298,35 @@ def radar_viewport_tiles(
     center_lat: float = RADAR_VIEW_LAT,
     center_lon: float = RADAR_VIEW_LON,
     zoom: float = RADAR_VIEW_ZOOM,
-    width_px: float = RADAR_MAP_WIDTH_PX,
+    width_px: float,
     height_px: float = RADAR_MAP_HEIGHT_PX,
 ) -> list[tuple[int, int]]:
     """
     XYZ tiles covering the desk map frame.
 
-    The frame is the same center, zoom, and pixel size the overlay is drawn at.
-    Sampling a different zoom, or only Houston and the center, makes the status
-    line disagree with the picture.
+    ``width_px`` is the live map column width. Tiles outside that rectangle
+    are not sampled, including Houston when the column is too narrow to show it.
     """
+    try:
+        width = float(width_px)
+        height = float(height_px)
+    except (TypeError, ValueError):
+        return []
+    if width <= 0 or height <= 0:
+        return []
     tile_zoom = _radar_probe_zoom(zoom)
     cx, cy = _project_px(center_lat, center_lon, zoom)
-    half_w = max(1.0, float(width_px)) / 2.0
-    half_h = max(1.0, float(height_px)) / 2.0
+    half_w = width / 2.0
+    half_h = height / 2.0
     lat_n, lon_w = _unproject_px(cx - half_w, cy - half_h, zoom)
     lat_s, lon_e = _unproject_px(cx + half_w, cy + half_h, zoom)
     x0, y0 = _slippy_tile(lat_n, lon_w, tile_zoom)
     x1, y1 = _slippy_tile(lat_s, lon_e, tile_zoom)
-    tiles = [
+    return [
         (x, y)
         for x in range(min(x0, x1), max(x0, x1) + 1)
         for y in range(min(y0, y1), max(y0, y1) + 1)
     ]
-    # Houston sits in the southeast of this frame and must be part of "in view".
-    houston = _slippy_tile(DEFAULT_LAT, DEFAULT_LON, tile_zoom)
-    if houston not in tiles:
-        tiles.append(houston)
-    return tiles
 
 
 def _png_has_echo(data: bytes) -> Optional[bool]:
@@ -345,20 +346,32 @@ def _png_has_echo(data: bytes) -> Optional[bool]:
     return count >= _RADAR_ECHO_PIXELS
 
 
-def _precip_in_view(client: httpx.Client, tile_url: str) -> Optional[bool]:
+def _precip_in_view(
+    client: httpx.Client,
+    tile_url: str,
+    *,
+    width_px: float | None,
+    height_px: float = RADAR_MAP_HEIGHT_PX,
+) -> Optional[bool]:
     """
-    True when the desk map frame has an echo, False when that frame is clear.
+    True when the live map frame has an echo, False when that frame is clear.
 
-    Samples every XYZ tile in the overlay's viewport at the overlay zoom.
-    None means those tiles could not be read, so the desk must not guess.
+    Samples only the XYZ tiles inside ``width_px`` by ``height_px``. None means
+    the width is not known yet, or the tiles could not be read. The desk must
+    not guess from a fixed frame.
     """
+    if width_px is None:
+        return None
     if "{z}" not in tile_url or "{x}" not in tile_url or "{y}" not in tile_url:
+        return None
+    tiles = radar_viewport_tiles(width_px=width_px, height_px=height_px)
+    if not tiles:
         return None
     tile_zoom = _radar_probe_zoom()
     checked = False
     echo = False
     headers = {**_HTTP_HEADERS, "Accept": "image/png,image/*,*/*"}
-    for x, y in radar_viewport_tiles():
+    for x, y in tiles:
         url = (
             tile_url.replace("{z}", str(tile_zoom))
             .replace("{x}", str(x))
@@ -435,53 +448,88 @@ def _iem_nexrad_overlay(client: httpx.Client) -> dict[str, Any]:
     }
 
 
-def fetch_radar_overlay(client: Optional[httpx.Client] = None) -> dict[str, Any]:
+def _fetch_radar_frame(client: httpx.Client) -> dict[str, Any]:
+    """Latest RainViewer frame, or IEM NEXRAD if RainViewer has none. No precip sample."""
+    errors: list[str] = []
+    try:
+        resp = client.get(RAINVIEWER_MAPS_URL, headers=_HTTP_HEADERS)
+        resp.raise_for_status()
+        parsed = _radar_from_rainviewer(resp.json())
+        if parsed is not None:
+            return parsed
+        errors.append("RainViewer: no past radar frame")
+        result = _iem_nexrad_overlay(client)
+    except Exception as exc:  # noqa: BLE001 — try the IEM fallback
+        errors.append(f"{RAINVIEWER_MAPS_URL}: {exc}")
+        result = _iem_nexrad_overlay(client)
+    if result.get("ok"):
+        return result
+    errors.append(str(result.get("error") or "IEM NEXRAD failed"))
+    return _radar_unavailable("; ".join(errors))
+
+
+def _radar_width_key(width_px: float | None) -> int | None:
+    """Integer pixel width of the map, or None when the column has not reported one."""
+    if width_px is None:
+        return None
+    try:
+        width = int(round(float(width_px)))
+    except (TypeError, ValueError):
+        return None
+    if width <= 0:
+        return None
+    return width
+
+
+def fetch_radar_overlay(
+    client: Optional[httpx.Client] = None,
+    *,
+    map_width_px: float | None = None,
+) -> dict[str, Any]:
     """
     Latest public precipitation radar tiles (no API key).
 
     Prefers RainViewer's latest past frame and falls back to IEM NEXRAD
     tiles. Never raises. The frame list is cached for about five minutes.
+    Precipitation is sampled only for ``map_width_px``, the live map column.
+    A cached sample from another width is not reused.
     """
     now = time.time()
-    cached = _radar_cache.get("result")
-    if cached is not None and now < float(_radar_cache.get("expires_at") or 0):
-        return dict(cached)
+    width_key = _radar_width_key(map_width_px)
+    frame = _radar_cache.get("frame")
+    fresh = frame is not None and now < float(_radar_cache.get("expires_at") or 0)
+    precip_cache: dict[int, Any] = _radar_cache.setdefault("precip", {})
+    if fresh and (width_key is None or width_key in precip_cache):
+        result = dict(frame)
+        result["precip_in_view"] = None if width_key is None else precip_cache[width_key]
+        result["map_width_px"] = width_key
+        return result
 
     own = client is None
     client = client or httpx.Client(timeout=_http_timeout(), follow_redirects=True)
-    errors: list[str] = []
     try:
-        try:
-            resp = client.get(RAINVIEWER_MAPS_URL, headers=_HTTP_HEADERS)
-            resp.raise_for_status()
-            parsed = _radar_from_rainviewer(resp.json())
-            if parsed is not None:
-                parsed["precip_in_view"] = _precip_in_view(client, str(parsed["tile_url"]))
-                result = parsed
-            else:
-                errors.append("RainViewer: no past radar frame")
-                result = _iem_nexrad_overlay(client)
-                if result.get("ok"):
-                    result["precip_in_view"] = _precip_in_view(client, str(result.get("tile_url") or ""))
-                else:
-                    errors.append(str(result.get("error") or "IEM NEXRAD failed"))
-                    result = _radar_unavailable("; ".join(errors))
-        except Exception as exc:  # noqa: BLE001 — try the IEM fallback
-            errors.append(f"{RAINVIEWER_MAPS_URL}: {exc}")
-            result = _iem_nexrad_overlay(client)
-            if result.get("ok"):
-                result["precip_in_view"] = _precip_in_view(client, str(result.get("tile_url") or ""))
-            else:
-                errors.append(str(result.get("error") or "IEM NEXRAD failed"))
-                result = _radar_unavailable("; ".join(errors))
+        if not fresh:
+            frame = _fetch_radar_frame(client)
+            frame = dict(frame)
+            frame["precip_in_view"] = None
+            ttl = _RADAR_CACHE_TTL if frame.get("ok") else min(60.0, _RADAR_CACHE_TTL)
+            _radar_cache["frame"] = frame
+            _radar_cache["precip"] = {}
+            _radar_cache["expires_at"] = now + ttl
+            precip_cache = _radar_cache["precip"]
+        assert frame is not None
+        result = dict(frame)
+        result["map_width_px"] = width_key
+        if width_key is None or not result.get("ok"):
+            result["precip_in_view"] = None
+            return result
+        precip = _precip_in_view(client, str(result.get("tile_url") or ""), width_px=width_key)
+        precip_cache[width_key] = precip
+        result["precip_in_view"] = precip
+        return result
     finally:
         if own:
             client.close()
-
-    ttl = _RADAR_CACHE_TTL if result.get("ok") else min(60.0, _RADAR_CACHE_TTL)
-    _radar_cache["result"] = result
-    _radar_cache["expires_at"] = now + ttl
-    return dict(result)
 
 
 def _eia_unavailable(message: str, *, skipped: bool = False) -> dict[str, Any]:

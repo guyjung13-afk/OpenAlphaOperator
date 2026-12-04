@@ -395,6 +395,75 @@ def _radar_legend_html() -> str:
     )
 
 
+_RADAR_MAP_WIDTH_KEY = "desk_radar_map_width"
+_RADAR_MAP_WIDTH = None
+
+# Measures the map column. A line break keeps this inline, not a file path.
+_RADAR_MAP_WIDTH_JS = """
+export default function (component) {
+  const { parentElement, setStateValue, key } = component
+  const root = parentElement.getRootNode()
+  const host = root && root.host ? root.host : parentElement
+  const seen = globalThis.__openalphaRadarWidthSeen || (globalThis.__openalphaRadarWidthSeen = {})
+  const boxes = globalThis.__openalphaRadarWidths || (globalThis.__openalphaRadarWidths = new WeakMap())
+  const id = String(key || "map")
+  let box = boxes.get(host)
+  if (!box) {
+    box = { timer: 0, setStateValue: setStateValue, observer: null }
+    const publish = () => {
+      const width = Math.round(host.getBoundingClientRect().width)
+      if (width <= 0 || seen[id] === width) return
+      seen[id] = width
+      box.setStateValue("width", width)
+    }
+    box.observer = new ResizeObserver(() => {
+      window.clearTimeout(box.timer)
+      box.timer = window.setTimeout(publish, 120)
+    })
+    box.observer.observe(host)
+    boxes.set(host, box)
+    publish()
+  } else {
+    box.setStateValue = setStateValue
+  }
+  return () => {
+    window.clearTimeout(box.timer)
+    if (box.observer) box.observer.disconnect()
+    boxes.delete(host)
+  }
+}
+"""
+
+
+def _radar_map_width_component():
+    """One registrar. Remaking it on every run would replace the component."""
+    global _RADAR_MAP_WIDTH
+    if _RADAR_MAP_WIDTH is None:
+        _RADAR_MAP_WIDTH = st.components.v2.component(
+            "openalpha_radar_map_width",
+            html="<span hidden></span>",
+            css=":host { display: block; height: 0; margin: 0; overflow: hidden; }\n",
+            js=_RADAR_MAP_WIDTH_JS,
+        )
+    return _RADAR_MAP_WIDTH
+
+
+def _live_map_width_px() -> int | None:
+    """Pixel width of this map column from the browser, once it has been measured."""
+    state = st.session_state.get(_RADAR_MAP_WIDTH_KEY)
+    raw = state.get("width") if isinstance(state, dict) else None
+    width = None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        width = int(raw)
+    _radar_map_width_component()(
+        key=_RADAR_MAP_WIDTH_KEY,
+        width="stretch",
+        height="content",
+        on_width_change=lambda: None,
+    )
+    return width
+
+
 def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX) -> None:
     """ERCOT/Houston map. The overlay checkbox stays; a clear frame still gets a status line."""
     title_col, toggle_col = st.columns([1.35, 1], gap="small")
@@ -402,41 +471,44 @@ def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX) -> None:
         st.markdown('<div class="panel-title">Radar</div>', unsafe_allow_html=True)
     with toggle_col:
         show = st.checkbox("Radar overlay", value=True, key="wx_radar_overlay")
-    radar: dict[str, Any] = fetch_radar_overlay() if show else {}
-    layers: list[dict[str, Any]] = []
-    if show and radar.get("ok") and radar.get("tile_url"):
-        layers.append(
-            {
-                "sourcetype": "raster",
-                "source": [str(radar["tile_url"])],
-                "below": "traces",
-                "opacity": 0.8,
-            }
+    # The measurer and the chart share this column. Gap none keeps the probe from opening a slot.
+    with st.container(gap=None):
+        map_width = _live_map_width_px()
+        radar: dict[str, Any] = fetch_radar_overlay(map_width_px=map_width) if show else {}
+        layers: list[dict[str, Any]] = []
+        if show and radar.get("ok") and radar.get("tile_url"):
+            layers.append(
+                {
+                    "sourcetype": "raster",
+                    "source": [str(radar["tile_url"])],
+                    "below": "traces",
+                    "opacity": 0.8,
+                }
+            )
+        site = weather_site()
+        fig = go.Figure(
+            go.Scattermapbox(
+                lat=[DEFAULT_LAT],
+                lon=[DEFAULT_LON],
+                mode="markers",
+                marker={"size": 12, "color": "#0a0a0a"},
+                text=[site],
+                hoverinfo="text",
+                showlegend=False,
+            )
         )
-    site = weather_site()
-    fig = go.Figure(
-        go.Scattermapbox(
-            lat=[DEFAULT_LAT],
-            lon=[DEFAULT_LON],
-            mode="markers",
-            marker={"size": 12, "color": "#0a0a0a"},
-            text=[site],
-            hoverinfo="text",
-            showlegend=False,
+        fig.update_layout(
+            mapbox={
+                "style": "open-street-map",
+                "center": {"lat": RADAR_VIEW_LAT, "lon": RADAR_VIEW_LON},
+                "zoom": RADAR_VIEW_ZOOM,
+                "layers": layers,
+            },
+            margin={"l": 0, "r": 0, "t": 0, "b": 0},
+            height=height,
+            paper_bgcolor="rgba(0,0,0,0)",
         )
-    )
-    fig.update_layout(
-        mapbox={
-            "style": "open-street-map",
-            "center": {"lat": RADAR_VIEW_LAT, "lon": RADAR_VIEW_LON},
-            "zoom": RADAR_VIEW_ZOOM,
-            "layers": layers,
-        },
-        margin={"l": 0, "r": 0, "t": 0, "b": 0},
-        height=height,
-        paper_bgcolor="rgba(0,0,0,0)",
-    )
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
     st.markdown(_radar_status_html(radar, show=show), unsafe_allow_html=True)
     if show and radar.get("ok"):
         st.markdown(_radar_legend_html(), unsafe_allow_html=True)
