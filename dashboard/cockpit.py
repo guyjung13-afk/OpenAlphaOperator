@@ -196,11 +196,14 @@ def _card_html(
     )
 
 
-def _card_row(cards: list[str], columns: int) -> None:
-    st.markdown(
-        f'<div class="desk-row desk-row-{columns}">{"".join(cards)}</div>',
-        unsafe_allow_html=True,
-    )
+def _card_row_html(cards: list[str]) -> str:
+    """One shared grid. Callers do not pick a column count, so a 3-card row cannot stretch."""
+    return f'<div class="desk-row">{"".join(cards)}</div>'
+
+
+def _card_row(cards: list[str], columns: int | None = None) -> None:
+    del columns  # width is .desk-row, not the old per-row count
+    st.markdown(_card_row_html(cards), unsafe_allow_html=True)
 
 
 def _prior_and_ago(store: Any, tag: str, sample: Any, *, quality: str, cadence: str) -> tuple[Any, Any]:

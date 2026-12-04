@@ -154,9 +154,12 @@ st.markdown(
         gap: 12px;
         margin: 0;
         align-items: stretch;
+        /* One track size for every row. A 3-card row must not stretch wider than a 4-card row. */
+        grid-template-columns: repeat(4, minmax(0, 1fr));
     }
-    .desk-row-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .desk-row-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    @media (max-width: 900px) {
+        .desk-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
     .desk-card {
         background: #ffffff;
         border: 1px solid #d1d5db;
