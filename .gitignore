@@ -60,3 +60,8 @@ coverage.xml
 # Local desk cache (public samples only, not secrets)
 logs/tag-store.json
 logs/ercot-grid.json
+
+# CPU fine-tune outputs. The base model stays in the Hugging Face cache.
+.venv-finetune/
+data/finetune/
+artifacts/finetune/

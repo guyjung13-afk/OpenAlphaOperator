@@ -12,6 +12,7 @@ OpenAlphaOperator/
 ├── Dockerfile              # multi-stage, non-root; default CMD = Streamlit
 ├── requirements.txt
 ├── requirements-dev.txt    # pytest + ruff (CI / local)
+├── requirements-finetune.txt  # CPU LoRA extras (not CI, not the desk)
 ├── pyproject.toml          # pytest / ruff / coverage config
 ├── .env.example            # copy → .env (never commit secrets)
 ├── .streamlit/
@@ -29,6 +30,7 @@ OpenAlphaOperator/
 │   │   ├── integrations.py # catalog + secrets/env loader
 │   │   └── connectors.py   # connection tests (Open-Meteo, EIA, Redis, …)
 │   ├── ingest/             # public feeds
+│   ├── finetune/           # public-feed dataset, CPU LoRA, eval
 │   ├── temporal/           # client, settings, worker
 │   ├── workflows/          # Scheduling_ETRM_Operator_Update
 │   └── activities/         # compute_and_land + fuse_scheduling_etrm
@@ -254,6 +256,79 @@ python -m spire_reactor.main --mode temporal
 python -m spire_reactor.main --mode trigger --ritual gas_burn_update \
   --payload "{\"plant_id\":\"DEMO-PUBLIC-1\",\"heat_rate\":7.5,\"award_mw\":500,\"actual_burn_mmbtu\":3750}"
 ```
+
+## Fine-tune on public feeds (CPU)
+
+A separate virtualenv fine-tunes a small model on the desk's public feeds.
+It does not read Snowflake or Alpha Generation data. It does not use the GPU,
+ROCm, Docker, or sudo. The desk's `.venv` is left as it is.
+
+The model is **Qwen/Qwen2.5-0.5B-Instruct** (Apache-2.0, 494,032,768 parameters).
+It sits in the 0.5B–1.5B band. The 0.5B size is the one that can finish an fp32
+LoRA run on CPU in a few hours. Qwen2.5-1.5B is the same license and about three
+times the step time. Gemma is not Apache-2.0.
+
+Run this from the repo root. `python3.14` is the interpreter on the Max.
+
+```bash
+python3.14 -m venv .venv-finetune
+source .venv-finetune/bin/activate
+python -m pip install --upgrade pip
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-finetune.txt
+
+python -m spire_reactor.finetune.build_dataset --out data/finetune
+
+python -m spire_reactor.finetune.train_lora \
+  --train data/finetune/train.jsonl \
+  --output artifacts/finetune/adapter \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --epochs 3 \
+  --max-steps 80
+
+python -m spire_reactor.finetune.eval_compare \
+  --eval data/finetune/eval.jsonl \
+  --adapter artifacts/finetune/adapter \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --output artifacts/finetune/eval.json
+```
+
+The CPU torch index is required. A plain `pip install torch` on Linux can pull a CUDA wheel.
+
+`build_dataset` calls Open-Meteo, EIA, ERCOT (hub and load-zone prices, plus PRC and EEA),
+PJM, and RainViewer. EIA and PJM need no key to run: with no key those tags are written
+as `source unavailable`. A RainViewer miss stays unavailable. It is not filled with
+another radar host. Precipitation is sampled only when `--radar-width` is the
+live map column width, the same rule as the desk overlay. The default command
+omits it, so the frame time is kept and precipitation stays unknown. There is
+no fixed map width. Desk display math, including the Houston–North spread, is
+not a training example. Nothing is read from Snowflake or from Alpha Generation.
+
+Training is fp32 LoRA, rank 8, on the attention projections (`q_proj`, `k_proj`,
+`v_proj`, `o_proj`). Batch size is 1. The sequence cap is 256. The run stops at
+3 epochs or 80 optimizer steps, whichever comes first. One core is left free.
+The adapter is a few megabytes in `artifacts/finetune/adapter`. The base weights
+stay in the Hugging Face cache (about 1 GB, public, no account).
+
+`eval_compare` runs the held-out examples through the base model and the adapter
+and writes `artifacts/finetune/eval.json`. It scores exact sentence match, number
+match, and whether an unavailable reading stayed unavailable (no invented number).
+
+### Expected time on this CPU
+
+These figures were not timed on the MS-S1 Max.
+
+| Step | What to expect |
+| --- | --- |
+| Create the venv and pip install | 5–15 minutes. The CPU torch wheel is the large download. |
+| `build_dataset` | A few minutes of public HTTP calls. |
+| First model download | A few minutes. About 1 GB, once. |
+| `train_lora` | About 20 minutes to 2 hours. A 0.49B fp32 step at sequence length 256 is roughly 15–90 seconds on a desktop CPU, and the run stops at 80 steps. The log line `elapsed_s` is the time so far. |
+| `eval_compare` | About 10–30 minutes. Two greedy passes over the held-out file. |
+
+Peak RAM for the 0.49B fp32 model plus LoRA is well under 8 GB. With about 105 GB free, the limit is CPU time, not memory.
+
+Generated JSONL and the adapter are gitignored. They stay on the machine that ran the job.
 
 ## Status
 

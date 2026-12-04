@@ -1,0 +1,12 @@
+# CPU LoRA extras for spire_reactor/finetune. Not installed by CI or the desk.
+# Install torch first from the CPU index so Linux pip does not pull a CUDA wheel:
+#   python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   python -m pip install -r requirements-finetune.txt
+#
+# Ranges that install on Python 3.14. torch itself is intentionally absent here.
+
+transformers>=4.46,<6
+peft>=0.13,<1
+accelerate>=1.1,<2
+sentencepiece>=0.2,<1
+protobuf>=4,<7
