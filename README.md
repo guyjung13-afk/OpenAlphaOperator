@@ -49,6 +49,41 @@ Tag names, units, and timestamps are documented in [docs/PUBLIC_TAGS.md](docs/PU
 
 A failed or missing source is `source unavailable` and has no number. FERC eLibrary is not wired.
 
+## Demo walkthrough
+
+Public data only. No Snowflake account and no Alpha Generation schema. Empty keys are the demo. The first screen still opens.
+
+1. From this folder, create a local virtualenv and install the desk. Do not install packages into the system Python.
+
+   ```bash
+   python -m venv .venv
+   ```
+
+   Windows:
+
+   ```bash
+   .venv\Scripts\activate
+   pip install -r requirements.txt
+   streamlit run dashboard/app.py
+   ```
+
+   macOS or Linux: `source .venv/bin/activate`, then the same `pip` and `streamlit` lines.
+
+2. Open http://localhost:8501. If Setup appears, choose **Demo only**. That path needs no EIA key, no PJM key, and no Redis.
+
+3. On the Real Time Desk, confirm the public cards. Open-Meteo weather and ERCOT hub prices fill in when those hosts answer. EIA and PJM stay `source unavailable` until you add a free key. They must not show a made-up number.
+
+4. The radar checkbox draws public RainViewer tiles (IEM NEXRAD only if RainViewer is down). The status line describes that same map frame.
+
+5. Leave the query panel alone when Ollama is not running. The desk hides it. Do not point the demo at a warehouse.
+
+6. Connector tests stay offline. They use fake HTTP responses:
+
+   ```bash
+   pip install -r requirements-dev.txt
+   pytest tests/test_public_connectors.py
+   ```
+
 ## Run on a single box
 
 Unprivileged user, no sudo, no Docker, no Temporal. From the repo root:
