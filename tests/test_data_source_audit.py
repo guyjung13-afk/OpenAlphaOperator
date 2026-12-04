@@ -15,3 +15,5 @@ def test_audit_report_rejects_snowflake_and_alpha_generation():
     assert "No Snowflake" in text
     assert "No Alpha Generation" in text
     assert "Nothing in this pass was deleted" in text
+    assert "152b9cc` (2026-12-01)" in text
+    assert "2026-11-10" not in text

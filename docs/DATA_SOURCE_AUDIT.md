@@ -1,6 +1,6 @@
 # Data source audit
 
-Read-only scan of `main` at `152b9cc` (2026-11-10). Nothing in this pass was deleted or rewritten. The desk demo is limited to public feeds and public connectors.
+Read-only scan of `main` at `152b9cc` (2026-12-01). Nothing in this pass was deleted or rewritten. The desk demo is limited to public feeds and public connectors.
 
 ## Result
 
