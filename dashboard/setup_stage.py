@@ -80,21 +80,21 @@ def _status_dot(ok: bool | None, skipped: bool = False, phase2: bool = False) ->
 def _feed_chip(row: dict[str, Any]) -> str:
     from spire_reactor.tags.staleness import freshness_word
 
-    freshness = str(row.get("freshness") or "unavailable")
-    if freshness == "live":
+    freshness = str(row.get("state") or row.get("freshness") or "unavailable")
+    if freshness in {"ok", "live"}:
         klass, mark = "feed-ok", "●"
     elif freshness in {"synthetic", "amber"}:
         klass, mark = "feed-synth", "●"
+    elif freshness in {"not_connected", "not connected"}:
+        klass, mark = "feed-muted", "○"
     elif freshness == "red" and row.get("as_of") is not None:
         klass, mark = "feed-bad", "●"
-    elif freshness == "not_connected":
-        klass, mark = "feed-muted", "○"
     else:
         klass, mark = "feed-bad", "●"
     word = freshness_word(row)
     as_of = str(row.get("as_of_label") or "").strip()
     parts: list[str] = [word]
-    if as_of and freshness not in {"not_connected", "unavailable"}:
+    if as_of and freshness not in {"not_connected", "not connected", "unavailable"}:
         parts.append(as_of)
     name = html.escape(str(row.get("name") or row.get("source") or ""))
     detail = html.escape(" · ".join(parts))
@@ -108,14 +108,22 @@ def _feed_chip(row: dict[str, Any]) -> str:
 
 def render_integration_status_strip() -> None:
     """Feed status for the cockpit sidebar. Uses the live tag store, not setup tests."""
-    from spire_reactor.tags.staleness import evaluate_all
+    from spire_reactor.tags.schema import utc_now
+    from spire_reactor.tags.staleness import evaluate_all, stale_key_rows
     from spire_reactor.tags.store import get_store
 
+    moment = utc_now()
     store = get_store()
     st.markdown("**Feeds**")
-    rows = evaluate_all(store=store)
-    chips = [_feed_chip(row) for row in rows]
-    live = [str(row["name"]) for row in rows if row.get("freshness") == "live"]
+    rows = evaluate_all(store=store, now=moment)
+    stale = stale_key_rows(store=store, now=moment)
+    chips: list[str] = []
+    for row in rows:
+        chips.append(_feed_chip(row))
+        for extra in stale:
+            if extra.get("source") == row.get("source"):
+                chips.append(_feed_chip(extra))
+    live = [str(row["name"]) for row in rows if row.get("state") == "ok" or row.get("freshness") == "ok"]
     st.markdown('<div class="feed-list">' + "".join(chips) + "</div>", unsafe_allow_html=True)
     if live:
         st.caption("Live · " + ", ".join(live))

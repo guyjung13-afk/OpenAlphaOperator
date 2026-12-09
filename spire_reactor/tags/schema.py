@@ -74,6 +74,13 @@ def format_local(moment: datetime) -> str:
     return moment.astimezone(desk_timezone()).strftime("%Y-%m-%d %H:%M %Z")
 
 
+def format_desk_clock(moment: datetime) -> str:
+    """Desk clock. Each instant is CST or CDT, including a repeated hour."""
+    local = moment.astimezone(desk_timezone())
+    label = local.tzname() or local.strftime("%Z")
+    return f"{local.strftime('%H:%M')} {label}"
+
+
 def format_period_date(moment: datetime) -> str:
     """EIA daily periods are the UTC calendar date, not a clock time."""
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%d")

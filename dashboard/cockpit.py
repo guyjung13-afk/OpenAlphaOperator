@@ -45,12 +45,21 @@ from spire_reactor.tags.schema import (
     ercot_eea_tag,
     ercot_lmp_tag,
     ercot_prc_tag,
+    format_desk_clock,
     format_period_date,
     key_tags,
     utc_now,
     weather_site,
 )
-from spire_reactor.tags.staleness import evaluate_all, freshness_word
+from spire_reactor.tags.staleness import (
+    FEED_OK,
+    FEED_SYNTHETIC,
+    evaluate_all,
+    freshness_word,
+    reading_state,
+    resolve_feed_state,
+    stale_key_rows,
+)
 from spire_reactor.tags.store import get_store
 
 from dashboard.setup_stage import render_integration_status_strip
@@ -78,7 +87,7 @@ def _to_display(value: float, unit: str, tag: str = "") -> float:
 
 
 def _clock(moment: Any) -> str:
-    return moment.astimezone(desk_timezone()).strftime("%H:%M CT")
+    return format_desk_clock(moment)
 
 
 def _tile_label(spec: Any) -> str:
@@ -228,11 +237,16 @@ def _prior_and_ago(store: Any, tag: str, sample: Any, *, quality: str, cadence: 
 
 def _freshness_kind(freshness: str) -> str:
     return {
+        "ok": "badge-green",
         "live": "badge-green",
+        "stale": "badge-amber",
+        "retained": "badge-amber",
         "amber": "badge-amber",
-        "red": "badge-red",
         "synthetic": "badge-amber",
+        "not connected": "badge-muted",
         "not_connected": "badge-muted",
+        "unavailable": "badge-red",
+        "red": "badge-red",
     }.get(freshness, "badge-red")
 
 
@@ -250,12 +264,10 @@ def _feed_chip_html(row: dict[str, Any]) -> str:
             as_of = _period_short(row["as_of"]) if row.get("as_of") is not None else as_of
         except Exception:  # noqa: BLE001
             pass
-    elif as_of.endswith(" CST") or as_of.endswith(" CDT") or as_of.endswith(" UTC"):
-        as_of = as_of.rsplit(" ", 1)[0] + " CT"
     age = str(row.get("age_label") or "").strip()
     detail = ""
-    freshness = row.get("freshness")
-    if as_of and freshness not in {"not_connected", "unavailable"}:
+    freshness = str(row.get("state") or row.get("freshness") or "")
+    if as_of and freshness not in {"not_connected", "not connected", "unavailable"}:
         if age and not row.get("daily"):
             detail = f'<span class="chip-asof">{html.escape(as_of)} · {html.escape(age)}</span>'
         else:
@@ -293,38 +305,43 @@ def _ollama_status() -> dict[str, Any]:
 
 
 def _last_good_sample(store: Any, spec: Any, state: str, quality: str) -> Any:
-    """Return the stored sample, including after a failed refresh. None only if there is none."""
-    if state == "not_connected":
+    """Stored sample for an as-of label. None when this feed has nothing to point at."""
+    if state in {"not_connected", "not connected"}:
         return None
     sample = store.latest(spec.tag, quality=quality)
     if sample is None or sample.value is None:
         return None
-    if state in {"ok", "stale", "synthetic"}:
-        return sample
-    if state == "unavailable":
-        return sample
-    return None
+    return sample
 
 
 def _eia_subtitle(sample: Any, health: dict[str, Any], state: str) -> str:
-    retained = state == "stale" or bool(health.get("retained")) or "refresh failed" in str(health.get("message") or "")
-    if state == "unavailable" and sample is not None:
-        retained = True
-    if sample is None or getattr(sample, "value", None) is None:
-        return "EIA daily"
-    if retained:
-        return f"EIA daily · {_period_short(sample.ts_utc)} · refresh failed, showing last good"
+    del sample, health
+    if state == "retained":
+        return "EIA daily · refresh failed"
     return "EIA daily"
 
 
-def _spec_card_html(spec: Any) -> str:
+def _spec_card_html(spec: Any, now: datetime | None = None) -> str:
     store = get_store()
+    moment = now or utc_now()
     health = store.health_for(spec.source) or {}
-    state = str(health.get("state") or "unavailable")
-    quality = QUALITY_SYNTHETIC if state == "synthetic" else "good"
+    state = resolve_feed_state(spec.source, store=store, now=moment)
+    quality = QUALITY_SYNTHETIC if state == FEED_SYNTHETIC else "good"
     sample = _last_good_sample(store, spec, state, quality)
     title = _tile_label(spec)
     subtitle = _eia_subtitle(sample, health, state) if spec.source == "eia" else ""
+    if state == FEED_OK and sample is not None and sample.ts_utc is not None:
+        sample_state = reading_state(spec.source, sample.ts_utc, store=store, now=moment)
+        if sample_state != FEED_OK:
+            as_of = _period_short(sample.ts_utc) if spec.cadence == "daily" else _clock(sample.ts_utc)
+            meta = sample_state if not as_of else f"{sample_state} · {as_of}"
+            return _card_html(title=title, value="—", subtitle=subtitle, meta=meta)
+    if state not in {FEED_OK, FEED_SYNTHETIC}:
+        as_of = ""
+        if sample is not None and sample.ts_utc is not None:
+            as_of = _period_short(sample.ts_utc) if spec.cadence == "daily" else _clock(sample.ts_utc)
+        meta = state if not as_of else f"{state} · {as_of}"
+        return _card_html(title=title, value="—", subtitle=subtitle, meta=meta)
     if sample is None or sample.value is None:
         return _card_html(title=title, value="—", subtitle=subtitle, meta="unavailable")
     prefix = "SYNTHETIC " if sample.quality == QUALITY_SYNTHETIC else ""
@@ -348,7 +365,7 @@ def _radar_moment(radar: dict[str, Any]) -> datetime | None:
         return None
 
 
-def _radar_status_html(radar: dict[str, Any], *, show: bool) -> str:
+def _radar_status_html(radar: dict[str, Any], *, show: bool, now: datetime | None = None) -> str:
     if not show:
         return '<p class="radar-status">Radar overlay off</p>'
     if not radar.get("ok"):
@@ -365,8 +382,9 @@ def _radar_status_html(radar: dict[str, Any], *, show: bool) -> str:
     as_of = None
     age_min = None
     if moment is not None:
-        as_of = moment.astimezone(desk_timezone()).strftime("%H:%M CT")
-        age_min = max(0, int((utc_now() - moment.astimezone(timezone.utc)).total_seconds() // 60))
+        as_of = format_desk_clock(moment)
+        clock = now or utc_now()
+        age_min = max(0, int((clock - moment.astimezone(timezone.utc)).total_seconds() // 60))
     precip = radar.get("precip_in_view")
     if precip is True:
         precip_text = "precipitation in view"
@@ -467,7 +485,7 @@ def _live_map_width_px() -> int | None:
     return width
 
 
-def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX) -> None:
+def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX, now: datetime | None = None) -> None:
     """ERCOT/Houston map. The overlay checkbox stays; a clear frame still gets a status line."""
     title_col, toggle_col = st.columns([1.35, 1], gap="small")
     with title_col:
@@ -512,19 +530,20 @@ def _weather_radar_map(*, height: int = RADAR_MAP_HEIGHT_PX) -> None:
             paper_bgcolor="rgba(0,0,0,0)",
         )
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-    st.markdown(_radar_status_html(radar, show=show), unsafe_allow_html=True)
+    st.markdown(_radar_status_html(radar, show=show, now=now), unsafe_allow_html=True)
     if show and radar.get("ok"):
         st.markdown(_radar_legend_html(), unsafe_allow_html=True)
 
 
-def _eia_history_chart(spec: Any) -> None:
+def _eia_history_chart(spec: Any, now: datetime | None = None) -> None:
     store = get_store()
+    moment = now or utc_now()
     health = store.health_for(spec.source) or {}
     state = str(health.get("state") or "unavailable")
     if state == "not_connected":
         return
     quality = QUALITY_SYNTHETIC if state == "synthetic" else "good"
-    points = store.series(spec.tag, utc_now() - timedelta(days=90), utc_now(), quality=quality)
+    points = store.series(spec.tag, moment - timedelta(days=90), moment, quality=quality)
     if state == "unavailable" and len(points) < 2:
         return
     if len(points) < 2:
@@ -565,12 +584,17 @@ def _derived_meta(current: float, prior: float | None, ago: float | None, unit: 
     return " · ".join(parts)
 
 
-def _gas_cards_html() -> list[str]:
+def _gas_cards_html(now: datetime | None = None) -> list[str]:
     store = get_store()
+    moment = now or utc_now()
     quality = QUALITY_SYNTHETIC if store.mode() == "synthetic" else "good"
     henry_spec = next((spec for spec in key_tags() if spec.tag == eia_price_tag()), None)
-    henry = _spec_card_html(henry_spec) if henry_spec is not None else _card_html(title="Henry Hub", value="—", meta="unavailable")
-    heat = implied_heat_rate(store=store, quality=quality)
+    henry = (
+        _spec_card_html(henry_spec, now=moment)
+        if henry_spec is not None
+        else _card_html(title="Henry Hub", value="—", meta="unavailable")
+    )
+    heat = implied_heat_rate(store=store, quality=quality, now=moment)
     if heat["ok"]:
         history = store.series(
             heat["houston"].tag,
@@ -578,8 +602,13 @@ def _gas_cards_html() -> list[str]:
             heat["houston"].ts_utc - timedelta(seconds=1),
             quality=quality,
         )
-        prior = implied_heat_rate_at(history[-1].ts_utc, store=store, quality=quality) if history else None
-        ago = implied_heat_rate_at(heat["houston"].ts_utc - timedelta(hours=24), store=store, quality=quality)
+        prior = implied_heat_rate_at(history[-1].ts_utc, store=store, quality=quality, now=moment) if history else None
+        ago = implied_heat_rate_at(
+            heat["houston"].ts_utc - timedelta(hours=24),
+            store=store,
+            quality=quality,
+            now=moment,
+        )
         gas = _period_short(heat["henry"].ts_utc)
         heat_card = _card_html(
             title="Implied heat rate",
@@ -596,7 +625,7 @@ def _gas_cards_html() -> list[str]:
             value="—",
             meta=missing,
         )
-    spread = houston_north_spread(store=store, quality=quality)
+    spread = houston_north_spread(store=store, quality=quality, now=moment)
     if spread["ok"]:
         history = store.series(
             spread["houston"].tag,
@@ -604,8 +633,13 @@ def _gas_cards_html() -> list[str]:
             spread["houston"].ts_utc - timedelta(seconds=1),
             quality=quality,
         )
-        prior = houston_north_spread_at(history[-1].ts_utc, store=store, quality=quality) if history else None
-        ago = houston_north_spread_at(spread["houston"].ts_utc - timedelta(hours=24), store=store, quality=quality)
+        prior = houston_north_spread_at(history[-1].ts_utc, store=store, quality=quality, now=moment) if history else None
+        ago = houston_north_spread_at(
+            spread["houston"].ts_utc - timedelta(hours=24),
+            store=store,
+            quality=quality,
+            now=moment,
+        )
         spread_card = _card_html(
             title="Houston–North spread",
             subtitle="HB_HOUSTON − HB_NORTH",
@@ -633,11 +667,12 @@ def _count_threshold_crossings(values: list[float], threshold: float = LMP_THRES
     return count
 
 
-def _lmp_threshold_chart(*, height: int = 352) -> None:
+def _lmp_threshold_chart(*, height: int = 352, now: datetime | None = None) -> None:
     store = get_store()
+    moment = now or utc_now()
     quality = QUALITY_SYNTHETIC if store.mode() == "synthetic" else "good"
     tag = ercot_lmp_tag("HB_HOUSTON")
-    end = utc_now()
+    end = moment
     start = end - timedelta(hours=LMP_CHART_HOURS)
     points = [row for row in store.series(tag, start, end, quality=quality) if row.value is not None]
     st.markdown('<div class="panel-title">Houston LMP</div>', unsafe_allow_html=True)
@@ -650,8 +685,13 @@ def _lmp_threshold_chart(*, height: int = 352) -> None:
             "USD/MWh": [float(point.value) for point in points],
         }
     )
+    clocks = [format_desk_clock(point.ts_utc) for point in points]
     chart = px.line(frame, x="time", y="USD/MWh")
-    chart.update_traces(line={"width": 2, "color": "#0f172a"}, hovertemplate="%{x|%H:%M}<br>%{y:.2f} USD/MWh<extra></extra>")
+    chart.update_traces(
+        line={"width": 2, "color": "#0f172a"},
+        customdata=clocks,
+        hovertemplate="%{customdata}<br>%{y:.2f} USD/MWh<extra></extra>",
+    )
     chart.add_hline(
         y=LMP_THRESHOLD_USD,
         line_dash="dot",
@@ -696,24 +736,16 @@ def _status_chip(name: str, kind: str, state: str, detail: str = "") -> str:
     )
 
 
-def _grid_age(observed: Any) -> tuple[str, str, str]:
-    """Badge class, live/stale word, and clock for one ERCOT grid reading."""
-    if not isinstance(observed, datetime):
-        return "badge-red", "unavailable", ""
-    moment = observed if observed.tzinfo is not None else observed.replace(tzinfo=timezone.utc)
-    age = (utc_now() - moment.astimezone(timezone.utc)).total_seconds()
-    as_of = _clock(moment)
-    if age > 60 * 60:
-        return "badge-red", "stale", as_of
-    if age > 15 * 60:
-        return "badge-amber", "stale", as_of
-    return "badge-green", "live", as_of
-
-
-def _grid_pills_html() -> str:
-    snapshot = load_grid_snapshot() or {}
+def _grid_pills_html(now: datetime | None = None) -> str:
+    """PRC and EEA use the ERCOT feed state. They do not keep a second clock."""
     store = get_store()
-    quality = QUALITY_SYNTHETIC if store.mode() == "synthetic" else "good"
+    moment = now or utc_now()
+    feed_state = resolve_feed_state("ercot", store=store, now=moment)
+    if feed_state != FEED_OK:
+        kind = _freshness_kind(feed_state)
+        return _status_chip("PRC", kind, feed_state) + _status_chip("EEA", kind, feed_state)
+    snapshot = load_grid_snapshot() or {}
+    quality = "good"
     prc_sample = store.latest(ercot_prc_tag(), quality=quality)
     eea_sample = store.latest(ercot_eea_tag(), quality=quality)
     prc = snapshot.get("prc_mw")
@@ -726,15 +758,12 @@ def _grid_pills_html() -> str:
     if observed is None:
         times = [row.ts_utc for row in (prc_sample, eea_sample) if row is not None]
         observed = max(times) if times else None
-    age_kind, age_word, as_of = _grid_age(observed) if observed is not None else ("badge-red", "unavailable", "")
+    as_of = _clock(observed) if isinstance(observed, datetime) else ""
     if isinstance(prc, (int, float)):
         prc_detail = f"{float(prc):,.0f} MW"
         if as_of:
             prc_detail = f"{prc_detail} · {as_of}"
-        if observed is None:
-            prc_chip = _status_chip("PRC", "badge-amber", "stale", prc_detail)
-        else:
-            prc_chip = _status_chip("PRC", age_kind, age_word, prc_detail)
+        prc_chip = _status_chip("PRC", "badge-green", FEED_OK, prc_detail)
     else:
         prc_chip = _status_chip("PRC", "badge-red", "unavailable")
     try:
@@ -753,15 +782,12 @@ def _grid_pills_html() -> str:
     if level is None:
         eea_chip = _status_chip("EEA", "badge-red", "unavailable")
     elif level >= 2:
-        detail = as_of
-        eea_chip = _status_chip("EEA", "badge-red", condition, detail)
-    elif age_word == "stale":
-        detail = f"{condition} · {as_of}" if as_of else condition
-        eea_chip = _status_chip("EEA", age_kind, "stale", detail)
+        eea_chip = _status_chip("EEA", "badge-red", condition, as_of)
     elif level == 1:
         eea_chip = _status_chip("EEA", "badge-amber", condition, as_of)
     else:
-        eea_chip = _status_chip("EEA", "badge-green", "live", f"{condition} · {as_of}" if as_of else condition)
+        detail = f"{condition} · {as_of}" if as_of else condition
+        eea_chip = _status_chip("EEA", "badge-green", FEED_OK, detail)
     return prc_chip + eea_chip
 
 
@@ -772,18 +798,29 @@ def _desk_footer() -> None:
 @st.fragment(run_every=timedelta(seconds=60))
 def _desk_fragment() -> None:
     _ensure_feeds()
+    now = utc_now()
     store = get_store()
     if store.mode() == "synthetic":
         st.warning("SYNTHETIC — offline sample, not a measurement. Refresh live feeds to clear it.")
 
-    by_source = {str(row.get("source")): row for row in evaluate_all(store=store)}
+    by_source = {str(row.get("source")): row for row in evaluate_all(store=store, now=now)}
+    stale = stale_key_rows(store=store, now=now)
     feed_order = ("open-meteo", "ercot", "eia")
-    chips = "".join(_feed_chip_html(by_source[source]) for source in feed_order if source in by_source)
-    chips += _grid_pills_html()
+    chips = ""
+    for source in feed_order:
+        if source in by_source:
+            chips += _feed_chip_html(by_source[source])
+        for extra in stale:
+            if extra.get("source") == source:
+                chips += _feed_chip_html(extra)
+    chips += _grid_pills_html(now=now)
     if "pjm" in by_source:
         chips += _feed_chip_html(by_source["pjm"])
+        for extra in stale:
+            if extra.get("source") == "pjm":
+                chips += _feed_chip_html(extra)
     fetched = store.fetched_at()
-    clock = _clock(utc_now())
+    clock = _clock(now)
     pulled = _clock(fetched) if fetched else "not yet"
     st.markdown(
         '<div class="desk-bar"><div class="desk-bar-row">'
@@ -799,28 +836,28 @@ def _desk_fragment() -> None:
 
     weather = grouped.get("open-meteo") or []
     if weather:
-        _card_row([_spec_card_html(spec) for spec in weather], len(weather))
+        _card_row([_spec_card_html(spec, now=now) for spec in weather], len(weather))
 
     hubs = grouped.get("ercot") or []
     if hubs:
-        _card_row([_spec_card_html(spec) for spec in hubs], min(4, len(hubs)))
+        _card_row([_spec_card_html(spec, now=now) for spec in hubs], min(4, len(hubs)))
 
-    _card_row(_gas_cards_html(), 3)
+    _card_row(_gas_cards_html(now=now), 3)
 
     left, right = st.columns([1.15, 1], gap="small")
     with left:
-        _lmp_threshold_chart(height=352)
+        _lmp_threshold_chart(height=352, now=now)
     with right:
-        _weather_radar_map(height=RADAR_MAP_HEIGHT_PX)
+        _weather_radar_map(height=RADAR_MAP_HEIGHT_PX, now=now)
     _desk_footer()
 
     eia_specs = grouped.get("eia") or []
     if eia_specs:
         with st.expander("Henry Hub history (90 days)", expanded=False):
-            _eia_history_chart(eia_specs[0])
+            _eia_history_chart(eia_specs[0], now=now)
 
     with st.expander("All public tags", expanded=False):
-        rows = summarize().get("latest") or []
+        rows = summarize(now=now).get("latest") or []
         if rows:
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
         else:
@@ -874,8 +911,9 @@ def _render_query_result(result: dict[str, Any]) -> None:
             continue
         if name not in {"query_pi_tag", "latest_pi_tag"}:
             continue
-        if payload.get("source_state") == "unavailable" or payload.get("error") == "source unavailable":
-            st.warning(f"{payload.get('tag')}: source unavailable")
+        source_state = str(payload.get("source_state") or "")
+        if source_state not in {"", "ok"} and not payload.get("points"):
+            st.warning(str(payload.get("message") or payload.get("error") or f"{payload.get('tag')}: {source_state}"))
             continue
         if payload.get("error") and not payload.get("points"):
             st.warning(f"{payload.get('tag')}: {payload.get('error')}")
@@ -909,6 +947,7 @@ def _operator_name() -> str:
 
 
 def _model_panel() -> None:
+    moment = utc_now()
     status = _ollama_status()
     st.subheader("Desk query")
     if not status.get("ok"):
@@ -935,7 +974,7 @@ def _model_panel() -> None:
             st.warning("Local model unavailable.")
         else:
             with st.spinner("Querying tags"):
-                st.session_state["desk_query"] = ask_desk(question)
+                st.session_state["desk_query"] = ask_desk(question, now=moment)
     if pinned:
         from spire_reactor.desk.pinned_queries import add_pin
 
@@ -956,6 +995,7 @@ def _model_panel() -> None:
 def _pinned_queries_panel() -> None:
     from spire_reactor.desk.pinned_queries import load_pins, remove_pin
 
+    moment = utc_now()
     operator = _operator_name()
     pins = load_pins(operator=operator)
     st.subheader("Pinned queries")
@@ -983,7 +1023,7 @@ def _pinned_queries_panel() -> None:
                     st.warning("Local model unavailable.")
                 else:
                     with st.spinner("Querying tags"):
-                        st.session_state[f"desk_query_pin_{pin_id}"] = ask_desk(pin["question"])
+                        st.session_state[f"desk_query_pin_{pin_id}"] = ask_desk(pin["question"], now=moment)
             result = st.session_state.get(f"desk_query_pin_{pin_id}")
             if isinstance(result, dict):
                 _render_query_result(result)
@@ -1030,11 +1070,18 @@ def _calculator() -> None:
                 )
 
 
+def _zone_caption(moment: datetime | None = None) -> str:
+    """Standing label. The instant's abbreviation is CST or CDT, never CT."""
+    local = (moment or utc_now()).astimezone(desk_timezone())
+    label = local.tzname() or local.strftime("%Z")
+    return f"Public feeds · times in {label}."
+
+
 def render_cockpit() -> None:
     """Public-tag desk. Works with no model, no Temporal, and no Docker."""
     _ensure_feeds()
     st.title("Real Time Desk")
-    st.caption("Public feeds · times in CT.")
+    st.caption(_zone_caption())
     with st.sidebar:
         st.markdown("### Desk")
         st.checkbox("Auto refresh (60s)", value=True, key="auto_refresh")

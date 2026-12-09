@@ -120,6 +120,15 @@ def resolve_query_window(
     }
 
 
+def _as_utc(moment: datetime | None) -> datetime:
+    """UTC instant. Naive values are UTC. Fold twins stop comparing equal."""
+    if moment is None:
+        return utc_now()
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
 def parse_time(text: str | None, *, now: datetime, default: datetime) -> datetime:
     """
     Parse a tool timestamp.
@@ -156,12 +165,14 @@ def parse_time(text: str | None, *, now: datetime, default: datetime) -> datetim
 class TagStore:
     """Process-local samples and source health. Safe to call from the desk and tools."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, cache_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._points: dict[str, dict[str, TagSample]] = {}
         self._health: list[dict[str, Any]] = []
         self._mode = "live"
         self._fetched_at: datetime | None = None
+        # None keeps this store in memory. The process singleton sets a path in get_store.
+        self.cache_path = cache_path
 
     def mode(self) -> str:
         with self._lock:
@@ -202,9 +213,17 @@ class TagStore:
             for sample in samples:
                 if sample.value is None:
                     continue
-                bucket = self._points.setdefault(sample.tag, {})
-                key = sample.ts_utc.astimezone(timezone.utc).isoformat()
-                bucket[key] = sample
+                moment = _as_utc(sample.ts_utc)
+                stored = TagSample(
+                    tag=sample.tag,
+                    ts_utc=moment,
+                    value=sample.value,
+                    unit=sample.unit,
+                    quality=sample.quality,
+                    source=sample.source,
+                )
+                bucket = self._points.setdefault(stored.tag, {})
+                bucket[moment.isoformat()] = stored
                 if len(bucket) > _MAX_POINTS:
                     for old in sorted(bucket)[: len(bucket) - _MAX_POINTS]:
                         del bucket[old]
@@ -229,15 +248,14 @@ class TagStore:
         canonical = spec.tag if spec else tag
         with self._lock:
             bucket = list(self._points.get(canonical, {}).values())
-        start_utc = start.astimezone(timezone.utc)
-        end_utc = end.astimezone(timezone.utc)
+        start_utc = _as_utc(start)
+        end_utc = _as_utc(end)
         picked = [
             sample
             for sample in bucket
-            if sample.quality == quality
-            and start_utc <= sample.ts_utc.astimezone(timezone.utc) <= end_utc
+            if sample.quality == quality and start_utc <= _as_utc(sample.ts_utc) <= end_utc
         ]
-        picked.sort(key=lambda sample: sample.ts_utc)
+        picked.sort(key=lambda sample: _as_utc(sample.ts_utc))
         return picked
 
     def latest(self, tag: str, *, quality: str = QUALITY_GOOD) -> TagSample | None:
@@ -248,7 +266,7 @@ class TagStore:
         picked = [sample for sample in bucket if sample.quality == quality and sample.value is not None]
         if not picked:
             return None
-        return max(picked, key=lambda sample: sample.ts_utc)
+        return max(picked, key=lambda sample: _as_utc(sample.ts_utc))
 
     def latest_at(
         self,
@@ -260,7 +278,7 @@ class TagStore:
         """Newest stored sample at or before ``at``. Does not invent a value."""
         spec = spec_for(tag)
         canonical = spec.tag if spec else tag
-        moment = at.astimezone(timezone.utc)
+        moment = _as_utc(at)
         with self._lock:
             bucket = list(self._points.get(canonical, {}).values())
         picked = [
@@ -268,38 +286,33 @@ class TagStore:
             for sample in bucket
             if sample.quality == quality
             and sample.value is not None
-            and sample.ts_utc.astimezone(timezone.utc) <= moment
+            and _as_utc(sample.ts_utc) <= moment
         ]
         if not picked:
             return None
-        return max(picked, key=lambda sample: sample.ts_utc)
+        return max(picked, key=lambda sample: _as_utc(sample.ts_utc))
 
-    def list_tags(self, filter_text: str | None = None) -> list[dict[str, Any]]:
+    def list_tags(self, filter_text: str | None = None, *, now: datetime | None = None) -> list[dict[str, Any]]:
         needle = (filter_text or "").strip().lower()
+        moment = _as_utc(now)
         rows: list[dict[str, Any]] = []
         for spec in catalog().values():
             blob = " ".join((spec.tag, spec.source, spec.unit, spec.description)).lower()
             if needle and needle not in blob:
                 continue
-            rows.append(self._tag_row(spec))
+            rows.append(self._tag_row(spec, now=moment))
         return rows
 
-    def _reading_state(self, spec: TagSpec, state: str) -> str:
-        """Serve stored samples when a refresh failed but the last good point is still here."""
-        if state in {"ok", "synthetic", "stale", "not_connected"}:
-            return state
-        if state == "unavailable":
-            sample = self.latest(spec.tag, quality=QUALITY_GOOD)
-            if sample is not None and sample.value is not None:
-                return "stale"
-        return state
+    def _canonical_feed_state(self, source: str, now: datetime | None = None) -> str:
+        from spire_reactor.tags.staleness import resolve_feed_state
 
-    def _tag_row(self, spec: TagSpec) -> dict[str, Any]:
-        health = self.health_for(spec.source) or {}
-        state = self._reading_state(spec, str(health.get("state") or "unavailable"))
-        latest = self.latest(spec.tag, quality=QUALITY_GOOD)
-        value = latest.value if latest and state in {"ok", "stale"} else None
-        ts = format_utc(latest.ts_utc) if latest and value is not None else None
+        return resolve_feed_state(source, store=self, now=now)
+
+    def _tag_row(self, spec: TagSpec, now: datetime | None = None) -> dict[str, Any]:
+        state = self._canonical_feed_state(spec.source, now)
+        latest = self.latest(spec.tag, quality=QUALITY_GOOD) if state == "ok" else None
+        value = None if latest is None else latest.value
+        ts = format_utc(latest.ts_utc) if latest is not None and value is not None else None
         return {
             "tag": spec.tag,
             "source": spec.source,
@@ -314,15 +327,26 @@ class TagStore:
             "quality": QUALITY_GOOD if value is not None else None,
         }
 
-    def _unavailable_payload(
+    def _confession(
         self,
         spec: TagSpec,
         state: str,
-        message: str,
         start: datetime,
         end: datetime,
         agg: str,
     ) -> dict[str, Any]:
+        """A feed that is not ok contributes no number. Say which state it is in."""
+        if state == "stale":
+            message = f"{spec.tag} is stale. It is not current."
+        elif state == "retained":
+            message = f"{spec.tag} is retained. The feed is down. It is not current."
+        elif state == "not connected":
+            message = f"{spec.tag} is not connected. The feed is down."
+        elif state == "synthetic":
+            message = f"{spec.tag} is synthetic. It is not a measurement."
+        else:
+            message = f"{spec.tag} is unavailable. The feed is down."
+        error = "source unavailable" if state == "unavailable" else message
         return {
             "tag": spec.tag,
             "unit": spec.unit,
@@ -335,8 +359,8 @@ class TagStore:
             "end": end.isoformat(),
             "aggregate_value": None,
             "points": [],
-            "error": "source unavailable",
-            "message": message or "source unavailable",
+            "error": error,
+            "message": message,
         }
 
     def _latest_payload(
@@ -385,32 +409,30 @@ class TagStore:
             "message": note,
         }
 
-    def latest_pi_tag(self, tag: str, *, quality: str = QUALITY_GOOD) -> dict[str, Any]:
+    def latest_pi_tag(
+        self,
+        tag: str,
+        *,
+        quality: str = QUALITY_GOOD,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
         """Most recent stored sample. Empty only when this source has never stored one."""
         spec = spec_for(tag)
         if spec is None:
             return {
                 "tag": tag,
                 "error": "unknown tag",
+                "message": f"{tag} is unavailable. The feed is down.",
                 "points": [],
                 "aggregate_value": None,
                 "source_state": "unavailable",
             }
-        health = self.health_for(spec.source) or {}
-        state = self._reading_state(spec, str(health.get("state") or "unavailable"))
-        now = utc_now()
-        if state == "unavailable":
-            return self._unavailable_payload(
-                spec,
-                state,
-                str(health.get("message") or "source unavailable"),
-                now,
-                now,
-                "last",
-            )
+        moment = _as_utc(now)
+        state = self._canonical_feed_state(spec.source, moment)
+        now = moment
+        if state != "ok":
+            return self._confession(spec, state, now, now, "last")
         note = "latest stored sample"
-        if state == "stale":
-            note = str(health.get("message") or "refresh failed, showing last good")
         return self._latest_payload(
             spec,
             now,
@@ -428,27 +450,29 @@ class TagStore:
         agg: str | None = None,
         *,
         quality: str = QUALITY_GOOD,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         """
         Read stored samples for one catalog tag.
 
         A missing window, a zero-width window, or an empty window shorter than
         30 minutes returns the latest stored sample at or before the requested
-        time. Wider ranges stay empty when they contain no samples. A failed
-        refresh still returns the last stored samples. Values are never filled in.
+        time, and only when this feed is ok. A feed that is not ok returns no
+        number and names its state. Values are never filled in from another feed.
         """
         spec = spec_for(tag)
         if spec is None:
             return {
                 "tag": tag,
                 "error": "unknown tag",
+                "message": f"{tag} is unavailable. The feed is down.",
                 "points": [],
+                "aggregate_value": None,
                 "source_state": "unavailable",
             }
-        health = self.health_for(spec.source) or {}
-        raw_state = str(health.get("state") or "unavailable")
-        state = self._reading_state(spec, raw_state)
-        now = utc_now()
+        moment = _as_utc(now)
+        state = self._canonical_feed_state(spec.source, moment)
+        now = moment
         try:
             window = resolve_query_window(start, end, now)
         except ValueError as exc:
@@ -470,16 +494,14 @@ class TagStore:
                 "points": [],
                 "source_state": state,
             }
-        if state == "unavailable":
-            return self._unavailable_payload(
+        if state != "ok":
+            return self._confession(
                 spec,
                 state,
-                str(health.get("message") or "source unavailable"),
                 start_dt,
                 end_dt,
                 "last" if window["mode"] == "latest" else agg_name,
             )
-        stale_note = str(health.get("message") or "refresh failed, showing last good") if state == "stale" else None
         if window["mode"] == "latest":
             base_note = str(window["note"] or "latest stored sample")
             return self._latest_payload(
@@ -487,7 +509,7 @@ class TagStore:
                 end_dt,
                 quality=quality,
                 state=state,
-                note=stale_note or base_note,
+                note=base_note,
                 clamped=bool(window["clamped"]),
             )
         samples = self.series(spec.tag, start_dt, end_dt, quality=quality)
@@ -524,12 +546,12 @@ class TagStore:
             "aggregate_value": None if aggregate is None else round(float(aggregate), 4),
             "points": [sample.to_dict() for sample in samples],
             "error": None,
-            "message": stale_note or window["note"],
+            "message": window["note"],
         }
 
     def _persist(self) -> None:
         """Write public samples to the local cache. Never raises."""
-        path = tag_store_path()
+        path = self.cache_path
         if path is None:
             return
         try:
@@ -564,10 +586,12 @@ _STORE = TagStore()
 _LOADED = False
 
 
-def tag_store_path() -> Path | None:
-    """Local JSON cache of public samples. Disabled under pytest."""
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        return None
+def tag_store_path() -> Path:
+    """Local JSON cache of public samples.
+
+    ``OPENALPHA_TAG_STORE_PATH`` points the cache somewhere else. Callers that
+    must not touch the repo pass that variable or ``TagStore(cache_path=...)``.
+    """
     raw = (os.getenv("OPENALPHA_TAG_STORE_PATH") or "").strip()
     if raw:
         return Path(raw).expanduser()
@@ -595,7 +619,7 @@ def _should_keep(sample: TagSample, now: datetime) -> bool:
 
 
 def _load_persisted(store: TagStore) -> None:
-    path = tag_store_path()
+    path = store.cache_path
     if path is None or not path.is_file():
         return
     try:
@@ -651,5 +675,6 @@ def get_store() -> TagStore:
     global _LOADED
     if not _LOADED:
         _LOADED = True
+        _STORE.cache_path = tag_store_path()
         _load_persisted(_STORE)
     return _STORE

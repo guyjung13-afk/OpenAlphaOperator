@@ -90,18 +90,38 @@ def _samples_from_dashboard(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return samples
 
 
+def _repeated_hour_day(day: datetime) -> bool:
+    """True when this Central calendar date contains the fall-back hour twice."""
+    probe = datetime(day.year, day.month, day.day, 1, 30)
+    first = probe.replace(tzinfo=_CT, fold=0)
+    second = probe.replace(tzinfo=_CT, fold=1)
+    return first.utcoffset() != second.utcoffset()
+
+
 def _mis_interval_end(date_s: str, hour_ending: str, interval: str, dst_flag: str) -> datetime:
+    """Interval-ending instant for one MIS row.
+
+    DeliveryHour is hour-ending. On the fall-back morning ERCOT repeats that
+    hour and sets DSTFlag Y on the second copy (standard time). The first copy
+    is daylight time. 02:00 is not inside the fold, so attaching a fold flag
+    to the first copy's interval 4 lands on 02:00 standard and collides with
+    the second copy. That daylight interval ends at the transition, which is
+    01:00 standard.
+    """
     day = datetime.strptime(date_s.strip(), "%m/%d/%Y")
-    start = day + timedelta(hours=int(hour_ending) - 1, minutes=int(interval) * 15)
-    fold = 1 if str(dst_flag).strip().upper() == "Y" else 0
+    end = day + timedelta(hours=int(hour_ending) - 1, minutes=int(interval) * 15)
+    repeated = str(dst_flag).strip().upper() == "Y"
+    if end.hour == 2 and end.minute == 0 and not repeated and _repeated_hour_day(end):
+        local = datetime(end.year, end.month, end.day, 1, 0, tzinfo=_CT, fold=1)
+        return local.astimezone(timezone.utc)
     local = datetime(
-        start.year,
-        start.month,
-        start.day,
-        start.hour,
-        start.minute,
+        end.year,
+        end.month,
+        end.day,
+        end.hour,
+        end.minute,
         tzinfo=_CT,
-        fold=fold,
+        fold=1 if repeated else 0,
     )
     return local.astimezone(timezone.utc)
 
