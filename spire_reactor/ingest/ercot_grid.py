@@ -13,17 +13,16 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
+from spire_reactor.ingest.ercot_lmp import _clean_ts_text, _is_ambiguous_ct, _parse_offset_ts
 from spire_reactor.tags.schema import QUALITY_GOOD, ercot_eea_tag, ercot_prc_tag
 
 ERCOT_DAILY_PRC_URL = os.getenv(
     "ERCOT_DAILY_PRC_URL",
     "https://www.ercot.com/api/1/services/read/dashboards/daily-prc.json",
 )
-_CT = ZoneInfo("America/Chicago")
 _HEADERS = {
     "User-Agent": "OpenAlphaOperator/0.1 (public ERCOT grid desk)",
     "Accept": "application/json, */*",
@@ -31,31 +30,28 @@ _HEADERS = {
 _SNAPSHOT = Path(__file__).resolve().parents[2] / "logs" / "ercot-grid.json"
 
 
-def _parse_offset_ts(text: str) -> datetime:
-    cleaned = text.strip().replace("Z", "+00:00")
-    if len(cleaned) >= 5 and cleaned[-5] in "+-" and cleaned[-3] != ":":
-        cleaned = cleaned[:-2] + ":" + cleaned[-2:]
-    if " " in cleaned and "T" not in cleaned:
-        cleaned = cleaned.replace(" ", "T", 1)
-    moment = datetime.fromisoformat(cleaned)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_CT)
-    return moment.astimezone(timezone.utc)
-
-
 def _observed_at(payload: dict[str, Any], condition: dict[str, Any]) -> datetime:
+    raw_epoch = condition.get("datetime")
+    epoch_dt: datetime | None = None
+    if raw_epoch is not None:
+        try:
+            epoch_dt = datetime.fromtimestamp(float(raw_epoch), tz=timezone.utc)
+        except (TypeError, ValueError, OSError, OverflowError):
+            epoch_dt = None
     raw_updated = payload.get("lastUpdated")
     if raw_updated:
         try:
+            cleaned = _clean_ts_text(str(raw_updated))
+            parsed = datetime.fromisoformat(cleaned)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(timezone.utc)
+            if _is_ambiguous_ct(parsed) and epoch_dt is not None:
+                return epoch_dt
             return _parse_offset_ts(str(raw_updated))
         except ValueError:
             pass
-    raw_epoch = condition.get("datetime")
-    if raw_epoch is not None:
-        try:
-            return datetime.fromtimestamp(float(raw_epoch), tz=timezone.utc)
-        except (TypeError, ValueError, OSError, OverflowError):
-            pass
+    if epoch_dt is not None:
+        return epoch_dt
     return datetime.now(timezone.utc)
 
 

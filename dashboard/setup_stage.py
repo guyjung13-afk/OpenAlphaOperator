@@ -78,23 +78,28 @@ def _status_dot(ok: bool | None, skipped: bool = False, phase2: bool = False) ->
 
 
 def _feed_chip(row: dict[str, Any]) -> str:
-    from spire_reactor.tags.staleness import freshness_word
+    from spire_reactor.tags.staleness import FeedState, freshness_word, normalize_state
 
-    freshness = str(row.get("freshness") or "unavailable")
-    if freshness == "live":
+    state = (
+        normalize_state(row.get("state"))
+        if row.get("state") is not None
+        else normalize_state(row.get("freshness"))
+    )
+    freshness = str(row.get("freshness") or state.value)
+    if state == FeedState.OK:
         klass, mark = "feed-ok", "●"
-    elif freshness in {"synthetic", "amber"}:
-        klass, mark = "feed-synth", "●"
-    elif freshness == "red" and row.get("as_of") is not None:
-        klass, mark = "feed-bad", "●"
-    elif freshness == "not_connected":
+    elif state == FeedState.NOT_CONNECTED:
         klass, mark = "feed-muted", "○"
+    elif state == FeedState.SYNTHETIC:
+        klass, mark = "feed-synth", "●"
+    elif state in {FeedState.STALE, FeedState.RETAINED}:
+        klass, mark = ("feed-bad", "●") if freshness == "red" else ("feed-synth", "●")
     else:
         klass, mark = "feed-bad", "●"
     word = freshness_word(row)
     as_of = str(row.get("as_of_label") or "").strip()
     parts: list[str] = [word]
-    if as_of and freshness not in {"not_connected", "unavailable"}:
+    if as_of and state not in {FeedState.NOT_CONNECTED, FeedState.UNAVAILABLE}:
         parts.append(as_of)
     name = html.escape(str(row.get("name") or row.get("source") or ""))
     detail = html.escape(" · ".join(parts))
@@ -108,14 +113,14 @@ def _feed_chip(row: dict[str, Any]) -> str:
 
 def render_integration_status_strip() -> None:
     """Feed status for the cockpit sidebar. Uses the live tag store, not setup tests."""
-    from spire_reactor.tags.staleness import evaluate_all
+    from spire_reactor.tags.staleness import evaluate_all, is_live
     from spire_reactor.tags.store import get_store
 
     store = get_store()
     st.markdown("**Feeds**")
     rows = evaluate_all(store=store)
     chips = [_feed_chip(row) for row in rows]
-    live = [str(row["name"]) for row in rows if row.get("freshness") == "live"]
+    live = [str(row["name"]) for row in rows if is_live(row)]
     st.markdown('<div class="feed-list">' + "".join(chips) + "</div>", unsafe_allow_html=True)
     if live:
         st.caption("Live · " + ", ".join(live))

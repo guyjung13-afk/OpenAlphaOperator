@@ -30,6 +30,14 @@ from spire_reactor.tags.schema import (
     utc_now,
     weather_tag,
 )
+from spire_reactor.tags.staleness import (
+    FeedState,
+    evaluate_all,
+    evaluate_sample,
+    evaluate_source,
+    is_live,
+    normalize_state,
+)
 from spire_reactor.tags.store import TagSample, get_store
 
 _PULL_LOCK = threading.Lock()
@@ -171,18 +179,18 @@ def _retain_last_good(feed: dict[str, Any]) -> dict[str, Any]:
     """
     A failed refresh must not blank a source that already has good samples.
 
-    Health becomes ``stale`` and the previous points stay in the store.
+    Health becomes ``retained`` and the previous points stay in the store.
     Unavailable is reserved for a source that has never stored a good sample.
-    ``not_connected`` (no key) stays not connected.
+    ``not connected`` (no key) stays not connected.
     """
-    state = str(feed.get("state") or "unavailable")
-    if feed.get("ok") or state in {"ok", "synthetic", "not_connected"}:
+    state = normalize_state(feed.get("state"))
+    if feed.get("ok") or state in {FeedState.OK, FeedState.SYNTHETIC, FeedState.NOT_CONNECTED}:
         return feed
     source = str(feed.get("source") or "")
     if not source or not _source_has_good_samples(source):
         return feed
     kept = dict(feed)
-    kept["state"] = "stale"
+    kept["state"] = FeedState.RETAINED.value
     kept["ok"] = False
     kept["retained"] = True
     prior = str(feed.get("message") or "").strip()
@@ -194,7 +202,7 @@ def _retain_last_good(feed: dict[str, Any]) -> dict[str, Any]:
 
 
 def _samples_from(feed: dict[str, Any]) -> list[TagSample]:
-    if not feed.get("ok") and feed.get("state") != "synthetic":
+    if not feed.get("ok") and normalize_state(feed.get("state")) != FeedState.SYNTHETIC:
         return []
     out: list[TagSample] = []
     for row in feed.get("samples") or []:
@@ -226,7 +234,9 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
         {
             "source": feed["source"],
             "ok": bool(feed.get("ok")),
-            "state": feed.get("state") or "unavailable",
+            "state": normalize_state(feed.get("state")).value,
+            "retained": bool(feed.get("retained"))
+            or normalize_state(feed.get("state")) == FeedState.RETAINED,
             "message": feed.get("message") or "",
             "fetched_at": fetched.isoformat(),
         }
@@ -242,34 +252,36 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     store.set_health(health)
     store.set_mode(mode)
     store.mark_fetched(fetched)
-    if mode != "synthetic":
-        _write_desk_health_file(health, mode)
-    return summarize()
+    _write_desk_health_file(health, mode, store=store, now=fetched)
+    return summarize(store=store, now=fetched)
 
 
-def summarize() -> dict[str, Any]:
-    store = get_store()
+def summarize(*, store: Any | None = None, now: datetime | None = None) -> dict[str, Any]:
+    store = store or get_store()
     mode = store.mode()
-    quality = QUALITY_SYNTHETIC if mode == "synthetic" else QUALITY_GOOD
+    moment = now or utc_now()
+    by_source = {
+        str(row["source"]): row for row in evaluate_all(store=store, now=moment)
+    }
     latest: list[dict[str, Any]] = []
     for spec in catalog().values():
-        health = store.health_for(spec.source) or {}
-        state = str(health.get("state") or "unavailable")
+        evaluated = by_source.get(spec.source) or evaluate_source(spec.source, store=store, now=moment)
+        state = normalize_state(evaluated.get("state"))
         sample = None
-        if state in {"ok", "synthetic", "stale"}:
-            sample = store.latest(spec.tag, quality=quality)
-        elif state == "unavailable" and quality == QUALITY_GOOD:
-            # Health can still say unavailable from an older pull. Serve the points.
-            found = store.latest(spec.tag, quality=quality)
-            if found is not None and found.value is not None:
+        if is_live(state):
+            found = store.latest(spec.tag, quality=QUALITY_GOOD)
+            if found is None or found.value is None:
+                state = FeedState.UNAVAILABLE
+            elif evaluate_sample(spec.source, found.ts_utc, now=moment) != FeedState.OK:
+                state = FeedState.STALE
+            else:
                 sample = found
-                state = "stale"
         latest.append(
             {
                 "tag": spec.tag,
                 "unit": spec.unit,
                 "source": spec.source,
-                "state": state,
+                "state": state.value,
                 "value": None if sample is None else sample.value,
                 "ts_utc": None if sample is None else sample.ts_utc.isoformat(),
                 "quality": None if sample is None else sample.quality,
@@ -282,36 +294,61 @@ def summarize() -> dict[str, Any]:
         "fetched_at": None if fetched is None else fetched.isoformat(),
         "timezone": desk_timezone_name(),
         "mode": mode,
-        "health": store.health(),
+        "health": store.health(now=moment),
         "latest": latest,
     }
 
 
-def _write_desk_health_file(health: list[dict[str, Any]], mode: str) -> None:
-    """Refresh logs/desk.health.json. No secrets. Best-effort; never raise."""
+def desk_health_path() -> Path | None:
+    """Path to logs/desk.health.json. Skipped under pytest unless explicitly configured."""
+    raw = (os.getenv("OPENALPHA_DESK_HEALTH_PATH") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    return Path(__file__).resolve().parents[2] / "logs" / "desk.health.json"
+
+
+def _write_desk_health_file(
+    health: list[dict[str, Any]],
+    mode: str,
+    *,
+    store: Any | None = None,
+    now: datetime | None = None,
+    path: Path | None = None,
+) -> None:
+    """Refresh logs/desk.health.json from the shared feed-state evaluator. Never raises."""
     try:
+        target = path if path is not None else desk_health_path()
+        if target is None:
+            return
         root = Path(__file__).resolve().parents[2]
-        path = root / "logs" / "desk.health.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         pid = os.getpid()
         pidfile = root / "logs" / "desk.pid"
         if pidfile.is_file():
             raw = pidfile.read_text(encoding="utf-8").strip()
             if raw.isdigit():
                 pid = int(raw)
-        sources = {
-            str(row.get("source") or ""): str(row.get("state") or "unavailable")
-            for row in health
+        active_store = store or get_store()
+        moment = now or utc_now()
+        evaluated = evaluate_all(store=active_store, now=moment)
+        sources: dict[str, str] = {
+            str(row["source"]): str(row["state"]) for row in evaluated
         }
+        for row in health:
+            src = str(row.get("source") or "")
+            if src and src not in sources:
+                sources[src] = str(evaluate_source(src, store=active_store, now=moment)["state"])
         payload = {
-            "timestamp": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "port": int(os.getenv("DESK_PORT", "8501") or "8501"),
             "pid": pid,
             "http_status": 200,
             "mode": mode,
             "sources": sources,
         }
-        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001 — health file must not take the desk down
         return
 
@@ -385,7 +422,7 @@ def _pjm_feed(api_key: str) -> dict[str, Any]:
         return {
             "source": "pjm",
             "ok": False,
-            "state": "not_connected",
+            "state": FeedState.NOT_CONNECTED.value,
             "message": "not connected",
             "samples": [],
         }
