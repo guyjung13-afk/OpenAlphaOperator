@@ -78,7 +78,7 @@ def test_feed_states_are_defined_once():
 
 @pytest.mark.unit
 def test_stale_eia_print_does_not_reach_the_heat_rate_or_the_query():
-    now = _now()
+    now = datetime(2026, 12, 20, 18, 0, tzinfo=timezone.utc)
     store = _desk(
         eia_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
         ercot_at=now - timedelta(minutes=5),
@@ -97,12 +97,12 @@ def test_stale_eia_print_does_not_reach_the_heat_rate_or_the_query():
     spread = houston_north_spread(store=store, now=now)
     assert spread["ok"] is True
     assert spread["value"] == pytest.approx(HOUSTON - NORTH)
-    gas = store.latest_pi_tag(eia_price_tag())
+    gas = store.latest_pi_tag(eia_price_tag(), now=now)
     assert gas["source_state"] == "stale"
     assert gas["aggregate_value"] is None
     assert gas["points"] == []
     assert "not current" in gas["message"]
-    price = store.latest_pi_tag(ercot_lmp_tag("HB_HOUSTON"))
+    price = store.latest_pi_tag(ercot_lmp_tag("HB_HOUSTON"), now=now)
     assert price["source_state"] == "ok"
     assert price["aggregate_value"] == pytest.approx(HOUSTON)
 
@@ -244,7 +244,7 @@ def test_dashboard_offsets_keep_both_copies_of_the_repeated_hour():
 
 @pytest.mark.unit
 def test_heat_card_shows_a_dash_and_names_the_stale_gas(monkeypatch: pytest.MonkeyPatch):
-    now = _now()
+    now = datetime(2026, 12, 20, 18, 0, tzinfo=timezone.utc)
     store = _desk(
         eia_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
         ercot_at=now - timedelta(minutes=5),
@@ -252,7 +252,7 @@ def test_heat_card_shows_a_dash_and_names_the_stale_gas(monkeypatch: pytest.Monk
     monkeypatch.setattr("dashboard.cockpit.get_store", lambda: store)
     from dashboard.cockpit import _gas_cards_html
 
-    html = "".join(_gas_cards_html())
+    html = "".join(_gas_cards_html(now=now))
     heat = html.split("Implied heat rate", 1)[1].split("Houston–North spread", 1)[0]
     assert '<div class="desk-card-value">—</div>' in heat
     assert "Henry Hub stale" in heat

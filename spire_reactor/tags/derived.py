@@ -12,7 +12,12 @@ from spire_reactor.tags.schema import (
     format_period_date,
     utc_now,
 )
-from spire_reactor.tags.staleness import FEED_OK, reading_state, resolve_feed_state
+from spire_reactor.tags.staleness import (
+    FEED_OK,
+    reading_state,
+    resolve_feed_state,
+    sample_is_current,
+)
 from spire_reactor.tags.store import TagSample, get_store
 
 HOUSTON_ENTITY = "HB_HOUSTON"
@@ -48,11 +53,16 @@ def _sample(store: Any, tag: str, *, quality: str = QUALITY_GOOD) -> TagSample |
     return sample
 
 
-def latest_eia_gas(store: Any, *, quality: str = QUALITY_GOOD) -> TagSample | None:
+def latest_eia_gas(
+    store: Any,
+    *,
+    quality: str = QUALITY_GOOD,
+    now: datetime | None = None,
+) -> TagSample | None:
     """Newest stored EIA period. The history series wins over an older clock timestamp."""
     tag = eia_price_tag()
     sample = _sample(store, tag, quality=quality)
-    end = utc_now()
+    end = now or utc_now()
     points = store.series(tag, end - timedelta(days=120), end, quality=quality)
     if not points:
         return sample
@@ -81,7 +91,7 @@ def implied_heat_rate(
     """Houston LMP (USD/MWh) / the newest Henry Hub period (USD/MMBtu) → MMBtu/MWh."""
     store = store or get_store()
     houston = _sample(store, houston_lmp_tag(), quality=quality)
-    henry = latest_eia_gas(store, quality=quality)
+    henry = latest_eia_gas(store, quality=quality, now=now)
     gas_date = gas_period_label(henry.ts_utc if henry else None)
     label = f"Houston LMP ÷ Henry Hub (EIA, {gas_date})"
     missing = [
@@ -178,6 +188,13 @@ def _feeds_ok(store: Any, sources: tuple[str, ...], now: datetime | None) -> boo
     return all(resolve_feed_state(source, store=store, now=now) == FEED_OK for source in sources)
 
 
+def _fresh_sample(source: str, sample: TagSample | None, at: datetime) -> bool:
+    """True when this input was still inside the live window at ``at``."""
+    if sample is None or sample.value is None or sample.ts_utc is None:
+        return False
+    return sample_is_current(source, sample.ts_utc, at)
+
+
 def implied_heat_rate_at(
     at: datetime,
     *,
@@ -190,7 +207,9 @@ def implied_heat_rate_at(
         return None
     houston = _value_at(store, houston_lmp_tag(), at, quality=quality)
     henry = _value_at(store, eia_price_tag(), at, quality=quality)
-    if houston is None or henry is None or float(henry.value) == 0:
+    if not _fresh_sample("ercot", houston, at) or not _fresh_sample("eia", henry, at):
+        return None
+    if float(henry.value) == 0:
         return None
     return float(houston.value) / float(henry.value)
 
@@ -207,7 +226,7 @@ def houston_north_spread_at(
         return None
     houston = _value_at(store, houston_lmp_tag(), at, quality=quality)
     north = _value_at(store, north_lmp_tag(), at, quality=quality)
-    if houston is None or north is None:
+    if not _fresh_sample("ercot", houston, at) or not _fresh_sample("ercot", north, at):
         return None
     return float(houston.value) - float(north.value)
 

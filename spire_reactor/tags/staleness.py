@@ -285,7 +285,7 @@ def as_of_for_source(store: Any, source: str, *, quality: str = QUALITY_GOOD) ->
             times.append(sample.ts_utc)
     if not times:
         return None
-    return max(times)
+    return max(times, key=lambda moment: moment if moment.tzinfo is None else moment.astimezone(timezone.utc))
 
 
 def evaluate_source(
@@ -326,3 +326,56 @@ def evaluate_all(*, store: Any | None = None, now: datetime | None = None) -> li
     store = store or get_store()
     publish_feed_states(store, now=now)
     return [evaluate_source(source, store=store, now=now) for _label, source in FEED_ORDER]
+
+
+def _tag_chip_name(tag: str, source: str) -> str:
+    parts = tag.split(".")
+    variable = parts[-1] if parts else tag
+    entity = parts[1] if len(parts) > 1 else tag
+    if source == "ercot" and variable == "LMP":
+        name = entity.replace("HB_", "").replace("LZ_", "LZ ").replace("_", " ").title()
+        return f"{name} LMP"
+    if source == "eia":
+        return "Henry Hub"
+    return tag
+
+
+def stale_key_rows(*, store: Any | None = None, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Key tags that are stale while their feed is still ok.
+
+    One old hub must not disappear behind a newer hub on the same feed.
+    """
+    store = store or get_store()
+    moment = _as_utc(now)
+    rows: list[dict[str, Any]] = []
+    for spec in catalog().values():
+        if not spec.key:
+            continue
+        feed = resolve_feed_state(spec.source, store=store, now=moment)
+        if feed != FEED_OK:
+            continue
+        quality = QUALITY_GOOD
+        sample = store.latest(spec.tag, quality=quality)
+        as_of = None if sample is None else sample.ts_utc
+        state = reading_state(spec.source, as_of, store=store, now=moment)
+        if state != FEED_STALE:
+            continue
+        daily = spec.cadence == "daily"
+        age = None if as_of is None else (moment - as_of.astimezone(timezone.utc)).total_seconds()
+        rows.append(
+            {
+                "source": spec.source,
+                "tag": spec.tag,
+                "name": _tag_chip_name(spec.tag, spec.source),
+                "state": state,
+                "freshness": state,
+                "as_of": as_of,
+                "as_of_label": "" if as_of is None else _as_of_label(as_of, daily=daily),
+                "age_seconds": age,
+                "age_label": "" if age is None else format_age(age, daily=daily),
+                "daily": daily,
+                "retained": False,
+                "message": "",
+            }
+        )
+    return rows

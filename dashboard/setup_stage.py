@@ -108,13 +108,21 @@ def _feed_chip(row: dict[str, Any]) -> str:
 
 def render_integration_status_strip() -> None:
     """Feed status for the cockpit sidebar. Uses the live tag store, not setup tests."""
-    from spire_reactor.tags.staleness import evaluate_all
+    from spire_reactor.tags.schema import utc_now
+    from spire_reactor.tags.staleness import evaluate_all, stale_key_rows
     from spire_reactor.tags.store import get_store
 
+    moment = utc_now()
     store = get_store()
     st.markdown("**Feeds**")
-    rows = evaluate_all(store=store)
-    chips = [_feed_chip(row) for row in rows]
+    rows = evaluate_all(store=store, now=moment)
+    stale = stale_key_rows(store=store, now=moment)
+    chips: list[str] = []
+    for row in rows:
+        chips.append(_feed_chip(row))
+        for extra in stale:
+            if extra.get("source") == row.get("source"):
+                chips.append(_feed_chip(extra))
     live = [str(row["name"]) for row in rows if row.get("state") == "ok" or row.get("freshness") == "ok"]
     st.markdown('<div class="feed-list">' + "".join(chips) + "</div>", unsafe_allow_html=True)
     if live:

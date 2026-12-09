@@ -13,13 +13,34 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
-from spire_reactor.tags.schema import catalog, desk_timezone, desk_timezone_name
+from spire_reactor.tags.schema import catalog, desk_timezone, desk_timezone_name, spec_for
+from spire_reactor.tags.staleness import FEED_OK, FEED_ORDER, resolve_feed_state
 from spire_reactor.tags.store import TagStore, get_store
+
+# One scan. Clocks, HE numbers, and dates are not readings. A leftover number is.
+_READING = re.compile(
+    r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"(?:\s*[ap]m)?(?:\s*(?:cst|cdt|ct|est|edt|et|utc|gmt))?"
+    r"|\bhe\s*\d{1,2}\b"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{4})?\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b"
+    r"|(?P<num>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_FEED_NAMES = {"eia": "EIA", "ercot": "ERCOT", "pjm": "PJM", "open-meteo": "Weather"}
+_FEED_ALIASES = (
+    ("eia", ("eia", "henry hub", "henry", "rngwhhd", "natural gas")),
+    ("ercot", ("ercot", "houston hub", "houston lmp", "north hub", "hb_houston", "hb_north")),
+    ("pjm", ("pjm", "western hub", "eastern hub")),
+    ("open-meteo", ("open-meteo", "open meteo", "weather")),
+)
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3.5:9b"
@@ -146,19 +167,173 @@ def _arguments(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _execute(name: str, arguments: dict[str, Any], store: TagStore) -> dict[str, Any]:
+def _execute(
+    name: str,
+    arguments: dict[str, Any],
+    store: TagStore,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     if name == "list_tags":
-        return {"tags": store.list_tags(str(arguments.get("filter") or ""))}
+        return {"tags": store.list_tags(str(arguments.get("filter") or ""), now=now)}
     if name == "latest_pi_tag":
-        return store.latest_pi_tag(str(arguments.get("tag") or ""))
+        return store.latest_pi_tag(str(arguments.get("tag") or ""), now=now)
     if name == "query_pi_tag":
         return store.query_pi_tag(
             str(arguments.get("tag") or ""),
             None if arguments.get("start") is None else str(arguments.get("start")),
             None if arguments.get("end") is None else str(arguments.get("end")),
             None if arguments.get("agg") is None else str(arguments.get("agg")),
+            now=now,
         )
     return {"error": f"unknown tool {name}", "points": []}
+
+
+def _desk_now(now: datetime | None) -> datetime:
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _requested_sources(question: str) -> list[str]:
+    text = question or ""
+    upper = text.upper()
+    low = text.lower()
+    found: list[str] = []
+
+    def add(source: str) -> None:
+        if source and source not in found:
+            found.append(source)
+
+    for spec in catalog().values():
+        if spec.tag.upper() in upper:
+            add(spec.source)
+    for source, aliases in _FEED_ALIASES:
+        if any(alias in low for alias in aliases):
+            add(source)
+    return found
+
+
+def _feed_label(source: str) -> str:
+    return _FEED_NAMES.get(source, source)
+
+
+def _confession(source: str, state: str) -> str:
+    """Name the feed and its state. A live feed is not called down."""
+    label = _feed_label(source)
+    if state == FEED_OK:
+        return f"{label} feed is ok; no current reading."
+    return f"{label} feed is down ({state}); no current reading."
+
+
+def _readings(text: str) -> list[str]:
+    return [match.group("num") for match in _READING.finditer(text or "") if match.group("num")]
+
+
+def _call_source(call: dict[str, Any]) -> str | None:
+    result = call.get("result") or {}
+    source = result.get("source")
+    if source:
+        return str(source)
+    arguments = call.get("arguments") or {}
+    spec = spec_for(str(arguments.get("tag") or ""))
+    return None if spec is None else spec.source
+
+
+def _backed(reading: str, numbers: list[float]) -> bool:
+    try:
+        value = float(reading)
+    except ValueError:
+        return False
+    return any(abs(value - number) <= 1e-6 * max(1.0, abs(number)) for number in numbers)
+
+
+def _tool_numbers(calls: list[dict[str, Any]]) -> list[float]:
+    numbers: list[float] = []
+    for call in calls:
+        if call.get("name") not in {"latest_pi_tag", "query_pi_tag"}:
+            continue
+        result = call.get("result") or {}
+        if str(result.get("source_state") or "") != FEED_OK or result.get("error"):
+            continue
+        value = result.get("aggregate_value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            numbers.append(float(value))
+        for point in result.get("points") or []:
+            if not isinstance(point, dict):
+                continue
+            point_value = point.get("value")
+            if isinstance(point_value, (int, float)) and not isinstance(point_value, bool):
+                numbers.append(float(point_value))
+    return numbers
+
+
+def _down_sources(sources: list[str], store: TagStore, now: datetime) -> list[str]:
+    return [source for source in sources if resolve_feed_state(source, store=store, now=now) != FEED_OK]
+
+
+def _confession_source(
+    requested: list[str],
+    calls: list[dict[str, Any]],
+    store: TagStore,
+    now: datetime,
+) -> tuple[str, str]:
+    down = _down_sources(requested, store, now)
+    if down:
+        source = down[0]
+        return source, resolve_feed_state(source, store=store, now=now)
+    for call in calls:
+        source = _call_source(call)
+        if source is None:
+            continue
+        state = resolve_feed_state(source, store=store, now=now)
+        if state != FEED_OK:
+            return source, state
+    if requested:
+        source = requested[0]
+        return source, resolve_feed_state(source, store=store, now=now)
+    for _name, source in FEED_ORDER:
+        state = resolve_feed_state(source, store=store, now=now)
+        if state != FEED_OK:
+            return source, state
+    return "ercot", resolve_feed_state("ercot", store=store, now=now)
+
+
+def _drop_other_feeds(
+    calls: list[dict[str, Any]],
+    requested: list[str],
+    down: list[str],
+) -> list[dict[str, Any]]:
+    """A down requested feed cannot be answered from some other feed."""
+    if not down:
+        return calls
+    allowed = set(requested)
+    kept: list[dict[str, Any]] = []
+    for call in calls:
+        source = _call_source(call)
+        if source is not None and source not in allowed and call.get("name") in {"latest_pi_tag", "query_pi_tag"}:
+            continue
+        kept.append(call)
+    return kept
+
+
+def _guard_message(
+    question: str,
+    message: str,
+    calls: list[dict[str, Any]],
+    store: TagStore,
+    now: datetime,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Replace an unbacked reading with one confession. Leave a number-free answer alone."""
+    requested = _requested_sources(question)
+    down = _down_sources(requested, store, now)
+    kept = _drop_other_feeds(calls, requested, down)
+    readings = _readings(message)
+    if not readings or all(_backed(reading, _tool_numbers(kept)) for reading in readings):
+        return message, kept
+    source, state = _confession_source(requested, kept, store, now)
+    return _confession(source, state), kept
 
 
 def ask_desk(
@@ -168,6 +343,7 @@ def ask_desk(
     host: str | None = None,
     model: str | None = None,
     now: datetime | None = None,
+    chat: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Ask the local model to call tag tools.
@@ -179,43 +355,52 @@ def ask_desk(
     base = (host or ollama_host()).rstrip("/")
     chosen = (model or ollama_model()).strip()
     tag_store = store or get_store()
+    moment = _desk_now(now)
     if not text:
         return {"ok": False, "host": base, "model": chosen, "calls": [], "error": "empty question"}
 
-    probe = probe_ollama(base)
-    if not probe.get("ok"):
-        return {
-            "ok": False,
-            "host": base,
-            "model": chosen,
-            "calls": [],
-            "message": "",
-            "error": probe.get("message") or "source unavailable",
-        }
+    if chat is None:
+        probe = probe_ollama(base)
+        if not probe.get("ok"):
+            return {
+                "ok": False,
+                "host": base,
+                "model": chosen,
+                "calls": [],
+                "message": "",
+                "error": probe.get("message") or "source unavailable",
+            }
 
+    requested = _requested_sources(text)
+    down = _down_sources(requested, tag_store, moment)
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt(now)},
+        {"role": "system", "content": system_prompt(moment)},
         {"role": "user", "content": text},
     ]
     calls: list[dict[str, Any]] = []
     note = ""
     try:
-        with httpx.Client(timeout=httpx.Timeout(90.0, connect=2.0)) as client:
+        client_cm = None if chat is not None else httpx.Client(timeout=httpx.Timeout(90.0, connect=2.0))
+        client = None if client_cm is None else client_cm.__enter__()
+        try:
             for _round in range(3):
-                body: dict[str, Any] = {
-                    "model": chosen,
-                    "messages": messages,
-                    "tools": TOOLS,
-                    "stream": False,
-                    "think": False,
-                    "options": {"temperature": 0},
-                }
-                response = client.post(f"{base}/api/chat", json=body)
-                if response.status_code == 400 and "think" in response.text.lower():
-                    body.pop("think", None)
+                if chat is not None:
+                    message = chat(messages) or {}
+                else:
+                    body: dict[str, Any] = {
+                        "model": chosen,
+                        "messages": messages,
+                        "tools": TOOLS,
+                        "stream": False,
+                        "think": False,
+                        "options": {"temperature": 0},
+                    }
                     response = client.post(f"{base}/api/chat", json=body)
-                response.raise_for_status()
-                message = (response.json() or {}).get("message") or {}
+                    if response.status_code == 400 and "think" in response.text.lower():
+                        body.pop("think", None)
+                        response = client.post(f"{base}/api/chat", json=body)
+                    response.raise_for_status()
+                    message = (response.json() or {}).get("message") or {}
                 tool_calls = message.get("tool_calls") or []
                 note = str(message.get("content") or "")
                 messages.append(
@@ -233,8 +418,33 @@ def ask_desk(
                         continue
                     name = str(fn.get("name") or "")
                     arguments = _arguments(fn.get("arguments"))
-                    result = _execute(name, arguments, tag_store)
-                    calls.append({"name": name, "arguments": arguments, "result": result})
+                    spec = spec_for(str(arguments.get("tag") or ""))
+                    if (
+                        name in {"latest_pi_tag", "query_pi_tag"}
+                        and down
+                        and spec is not None
+                        and spec.source not in requested
+                    ):
+                        result = {
+                            "tag": spec.tag,
+                            "unit": spec.unit,
+                            "source": spec.source,
+                            "source_state": "blocked",
+                            "aggregate_value": None,
+                            "points": [],
+                            "error": "cross-feed substitution refused",
+                            "message": "Cannot fill in a down feed from another feed.",
+                        }
+                    else:
+                        result = _execute(name, arguments, tag_store, now=moment)
+                        if name == "list_tags" and down:
+                            allowed = set(requested)
+                            result["tags"] = [
+                                row
+                                for row in (result.get("tags") or [])
+                                if isinstance(row, dict) and row.get("source") in allowed
+                            ]
+                        calls.append({"name": name, "arguments": arguments, "result": result})
                     messages.append(
                         {
                             "role": "tool",
@@ -242,6 +452,9 @@ def ask_desk(
                             "content": json.dumps(result, default=str),
                         }
                     )
+        finally:
+            if client_cm is not None:
+                client_cm.__exit__(None, None, None)
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
@@ -252,11 +465,12 @@ def ask_desk(
             "error": f"source unavailable: {exc}",
         }
 
+    guarded, calls = _guard_message(text, note.strip(), calls, tag_store, moment)
     return {
         "ok": True,
         "host": base,
         "model": chosen,
         "calls": calls,
-        "message": note.strip(),
+        "message": guarded,
         "error": None,
     }

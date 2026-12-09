@@ -249,17 +249,19 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     store.mark_fetched(fetched)
     publish_feed_states(store, now=fetched)
     if mode != "synthetic":
-        _write_desk_health_file(store, mode)
-    return summarize()
+        _write_desk_health_file(store, mode, now=fetched)
+    return summarize(now=fetched)
 
 
-def summarize() -> dict[str, Any]:
+def summarize(now: datetime | None = None) -> dict[str, Any]:
     store = get_store()
+    moment = now or utc_now()
     mode = store.mode()
     quality = QUALITY_SYNTHETIC if mode == "synthetic" else QUALITY_GOOD
     latest: list[dict[str, Any]] = []
+    states = health_sources(store, now=moment)
     for spec in catalog().values():
-        state = str(health_sources(store).get(spec.source) or "unavailable")
+        state = str(states.get(spec.source) or "unavailable")
         sample = None
         # A number leaves the store only while the shared state is ok.
         if state == "ok":
@@ -307,14 +309,27 @@ def health_file_document(store: Any, mode: str, *, now: datetime | None = None) 
     }
 
 
-def _write_desk_health_file(store: Any, mode: str) -> None:
-    """Refresh logs/desk.health.json. No secrets. Best-effort; never raise."""
+def desk_health_path() -> Path:
+    """Health file. ``OPENALPHA_DESK_HEALTH_PATH`` moves it off the repo logs."""
+    raw = (os.getenv("OPENALPHA_DESK_HEALTH_PATH") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(__file__).resolve().parents[2] / "logs" / "desk.health.json"
+
+
+def _write_desk_health_file(
+    store: Any,
+    mode: str,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Refresh the health file. No secrets. Best-effort; never raise."""
     try:
-        root = Path(__file__).resolve().parents[2]
-        path = root / "logs" / "desk.health.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = health_file_document(store, mode)
-        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        target = path or desk_health_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = health_file_document(store, mode, now=now)
+        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001 — health file must not take the desk down
         return
 
