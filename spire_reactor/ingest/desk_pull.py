@@ -30,6 +30,7 @@ from spire_reactor.tags.schema import (
     utc_now,
     weather_tag,
 )
+from spire_reactor.tags.staleness import health_sources, publish_feed_states
 from spire_reactor.tags.store import TagSample, get_store
 
 _PULL_LOCK = threading.Lock()
@@ -222,16 +223,20 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     fetched = utc_now()
     if mode != "synthetic":
         feeds = [_retain_last_good(feed) for feed in feeds]
-    health = [
-        {
-            "source": feed["source"],
-            "ok": bool(feed.get("ok")),
-            "state": feed.get("state") or "unavailable",
-            "message": feed.get("message") or "",
-            "fetched_at": fetched.isoformat(),
-        }
-        for feed in feeds
-    ]
+    health = []
+    for feed in feeds:
+        raw_state = str(feed.get("state") or "unavailable")
+        health.append(
+            {
+                "source": feed["source"],
+                "ok": bool(feed.get("ok")),
+                "pull_state": str(feed.get("pull_state") or raw_state),
+                "state": raw_state,
+                "retained": bool(feed.get("retained")) or raw_state == "stale",
+                "message": feed.get("message") or "",
+                "fetched_at": fetched.isoformat(),
+            }
+        )
     samples: list[TagSample] = []
     for feed in feeds:
         samples.extend(_samples_from(feed))
@@ -242,8 +247,9 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     store.set_health(health)
     store.set_mode(mode)
     store.mark_fetched(fetched)
+    publish_feed_states(store, now=fetched)
     if mode != "synthetic":
-        _write_desk_health_file(health, mode)
+        _write_desk_health_file(store, mode)
     return summarize()
 
 
@@ -253,17 +259,11 @@ def summarize() -> dict[str, Any]:
     quality = QUALITY_SYNTHETIC if mode == "synthetic" else QUALITY_GOOD
     latest: list[dict[str, Any]] = []
     for spec in catalog().values():
-        health = store.health_for(spec.source) or {}
-        state = str(health.get("state") or "unavailable")
+        state = str(health_sources(store).get(spec.source) or "unavailable")
         sample = None
-        if state in {"ok", "synthetic", "stale"}:
+        # A number leaves the store only while the shared state is ok.
+        if state == "ok":
             sample = store.latest(spec.tag, quality=quality)
-        elif state == "unavailable" and quality == QUALITY_GOOD:
-            # Health can still say unavailable from an older pull. Serve the points.
-            found = store.latest(spec.tag, quality=quality)
-            if found is not None and found.value is not None:
-                sample = found
-                state = "stale"
         latest.append(
             {
                 "tag": spec.tag,
@@ -287,30 +287,33 @@ def summarize() -> dict[str, Any]:
     }
 
 
-def _write_desk_health_file(health: list[dict[str, Any]], mode: str) -> None:
+def health_file_document(store: Any, mode: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """Health-file body. ``sources`` is ``health_sources``, the same map the chips use."""
+    root = Path(__file__).resolve().parents[2]
+    pid = os.getpid()
+    pidfile = root / "logs" / "desk.pid"
+    if pidfile.is_file():
+        raw = pidfile.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            pid = int(raw)
+    moment = now or utc_now()
+    return {
+        "timestamp": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "port": int(os.getenv("DESK_PORT", "8501") or "8501"),
+        "pid": pid,
+        "http_status": 200,
+        "mode": mode,
+        "sources": health_sources(store, now=moment),
+    }
+
+
+def _write_desk_health_file(store: Any, mode: str) -> None:
     """Refresh logs/desk.health.json. No secrets. Best-effort; never raise."""
     try:
         root = Path(__file__).resolve().parents[2]
         path = root / "logs" / "desk.health.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        pid = os.getpid()
-        pidfile = root / "logs" / "desk.pid"
-        if pidfile.is_file():
-            raw = pidfile.read_text(encoding="utf-8").strip()
-            if raw.isdigit():
-                pid = int(raw)
-        sources = {
-            str(row.get("source") or ""): str(row.get("state") or "unavailable")
-            for row in health
-        }
-        payload = {
-            "timestamp": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "port": int(os.getenv("DESK_PORT", "8501") or "8501"),
-            "pid": pid,
-            "http_status": 200,
-            "mode": mode,
-            "sources": sources,
-        }
+        payload = health_file_document(store, mode)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001 — health file must not take the desk down
         return

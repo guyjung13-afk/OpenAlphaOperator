@@ -284,22 +284,16 @@ class TagStore:
             rows.append(self._tag_row(spec))
         return rows
 
-    def _reading_state(self, spec: TagSpec, state: str) -> str:
-        """Serve stored samples when a refresh failed but the last good point is still here."""
-        if state in {"ok", "synthetic", "stale", "not_connected"}:
-            return state
-        if state == "unavailable":
-            sample = self.latest(spec.tag, quality=QUALITY_GOOD)
-            if sample is not None and sample.value is not None:
-                return "stale"
-        return state
+    def _canonical_feed_state(self, source: str) -> str:
+        from spire_reactor.tags.staleness import resolve_feed_state
+
+        return resolve_feed_state(source, store=self)
 
     def _tag_row(self, spec: TagSpec) -> dict[str, Any]:
-        health = self.health_for(spec.source) or {}
-        state = self._reading_state(spec, str(health.get("state") or "unavailable"))
-        latest = self.latest(spec.tag, quality=QUALITY_GOOD)
-        value = latest.value if latest and state in {"ok", "stale"} else None
-        ts = format_utc(latest.ts_utc) if latest and value is not None else None
+        state = self._canonical_feed_state(spec.source)
+        latest = self.latest(spec.tag, quality=QUALITY_GOOD) if state == "ok" else None
+        value = None if latest is None else latest.value
+        ts = format_utc(latest.ts_utc) if latest is not None and value is not None else None
         return {
             "tag": spec.tag,
             "source": spec.source,
@@ -314,15 +308,26 @@ class TagStore:
             "quality": QUALITY_GOOD if value is not None else None,
         }
 
-    def _unavailable_payload(
+    def _confession(
         self,
         spec: TagSpec,
         state: str,
-        message: str,
         start: datetime,
         end: datetime,
         agg: str,
     ) -> dict[str, Any]:
+        """A feed that is not ok contributes no number. Say which state it is in."""
+        if state == "stale":
+            message = f"{spec.tag} is stale. It is not current."
+        elif state == "retained":
+            message = f"{spec.tag} is retained. The feed is down. It is not current."
+        elif state == "not connected":
+            message = f"{spec.tag} is not connected. The feed is down."
+        elif state == "synthetic":
+            message = f"{spec.tag} is synthetic. It is not a measurement."
+        else:
+            message = f"{spec.tag} is unavailable. The feed is down."
+        error = "source unavailable" if state == "unavailable" else message
         return {
             "tag": spec.tag,
             "unit": spec.unit,
@@ -335,8 +340,8 @@ class TagStore:
             "end": end.isoformat(),
             "aggregate_value": None,
             "points": [],
-            "error": "source unavailable",
-            "message": message or "source unavailable",
+            "error": error,
+            "message": message,
         }
 
     def _latest_payload(
@@ -392,25 +397,16 @@ class TagStore:
             return {
                 "tag": tag,
                 "error": "unknown tag",
+                "message": f"{tag} is unavailable. The feed is down.",
                 "points": [],
                 "aggregate_value": None,
                 "source_state": "unavailable",
             }
-        health = self.health_for(spec.source) or {}
-        state = self._reading_state(spec, str(health.get("state") or "unavailable"))
+        state = self._canonical_feed_state(spec.source)
         now = utc_now()
-        if state == "unavailable":
-            return self._unavailable_payload(
-                spec,
-                state,
-                str(health.get("message") or "source unavailable"),
-                now,
-                now,
-                "last",
-            )
+        if state != "ok":
+            return self._confession(spec, state, now, now, "last")
         note = "latest stored sample"
-        if state == "stale":
-            note = str(health.get("message") or "refresh failed, showing last good")
         return self._latest_payload(
             spec,
             now,
@@ -434,20 +430,20 @@ class TagStore:
 
         A missing window, a zero-width window, or an empty window shorter than
         30 minutes returns the latest stored sample at or before the requested
-        time. Wider ranges stay empty when they contain no samples. A failed
-        refresh still returns the last stored samples. Values are never filled in.
+        time, and only when this feed is ok. A feed that is not ok returns no
+        number and names its state. Values are never filled in from another feed.
         """
         spec = spec_for(tag)
         if spec is None:
             return {
                 "tag": tag,
                 "error": "unknown tag",
+                "message": f"{tag} is unavailable. The feed is down.",
                 "points": [],
+                "aggregate_value": None,
                 "source_state": "unavailable",
             }
-        health = self.health_for(spec.source) or {}
-        raw_state = str(health.get("state") or "unavailable")
-        state = self._reading_state(spec, raw_state)
+        state = self._canonical_feed_state(spec.source)
         now = utc_now()
         try:
             window = resolve_query_window(start, end, now)
@@ -470,16 +466,14 @@ class TagStore:
                 "points": [],
                 "source_state": state,
             }
-        if state == "unavailable":
-            return self._unavailable_payload(
+        if state != "ok":
+            return self._confession(
                 spec,
                 state,
-                str(health.get("message") or "source unavailable"),
                 start_dt,
                 end_dt,
                 "last" if window["mode"] == "latest" else agg_name,
             )
-        stale_note = str(health.get("message") or "refresh failed, showing last good") if state == "stale" else None
         if window["mode"] == "latest":
             base_note = str(window["note"] or "latest stored sample")
             return self._latest_payload(
@@ -487,7 +481,7 @@ class TagStore:
                 end_dt,
                 quality=quality,
                 state=state,
-                note=stale_note or base_note,
+                note=base_note,
                 clamped=bool(window["clamped"]),
             )
         samples = self.series(spec.tag, start_dt, end_dt, quality=quality)
@@ -524,7 +518,7 @@ class TagStore:
             "aggregate_value": None if aggregate is None else round(float(aggregate), 4),
             "points": [sample.to_dict() for sample in samples],
             "error": None,
-            "message": stale_note or window["note"],
+            "message": window["note"],
         }
 
     def _persist(self) -> None:

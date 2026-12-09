@@ -1,13 +1,18 @@
 """
-Per-feed freshness for the Real Time Desk.
+Per-feed state for the Real Time Desk.
+
+The six words below are the only feed states. Status chips, derived cards,
+the health file, and the desk query all read ``resolve_feed_state``. They do
+not keep a second copy of the rules.
 
 Age is measured from the newest stored sample, not from the last pull.
-'Live' is earned only while the sample is inside the feed's amber cutoff.
+``ok`` is earned only while that sample is inside the feed's live cutoff
+and the last pull succeeded.
 
 Cutoffs (from WAL-2026-11-19-02):
-  ERCOT      amber after 15 minutes, red after 60 minutes
-  Open-Meteo amber after 90 minutes, red after 6 hours
-  EIA daily  amber if the period is older than 3 business days, red after 7 calendar days
+  ERCOT      past the live window after 15 minutes
+  Open-Meteo past the live window after 90 minutes
+  EIA daily  past the live window after 3 business days
   PJM        stays not connected unless a key is later attached
 """
 
@@ -20,7 +25,7 @@ from spire_reactor.tags.schema import (
     QUALITY_GOOD,
     QUALITY_SYNTHETIC,
     catalog,
-    desk_timezone,
+    format_desk_clock,
     format_period_date,
 )
 from spire_reactor.tags.store import get_store
@@ -42,6 +47,22 @@ FEED_ORDER: tuple[tuple[str, str], ...] = (
     ("PJM", "pjm"),
 )
 
+# The only feed-state vocabulary. Surfaces import these; they do not restate them.
+FEED_OK = "ok"
+FEED_STALE = "stale"
+FEED_RETAINED = "retained"
+FEED_UNAVAILABLE = "unavailable"
+FEED_NOT_CONNECTED = "not connected"
+FEED_SYNTHETIC = "synthetic"
+FEED_STATES: tuple[str, ...] = (
+    FEED_OK,
+    FEED_STALE,
+    FEED_RETAINED,
+    FEED_UNAVAILABLE,
+    FEED_NOT_CONNECTED,
+    FEED_SYNTHETIC,
+)
+
 
 def business_days_after(start: datetime, end: datetime) -> int:
     """Count weekdays in (start.date, end.date]. Weekends only; no holiday calendar."""
@@ -58,17 +79,19 @@ def business_days_after(start: datetime, end: datetime) -> int:
 
 
 def freshness_word(row: dict[str, Any]) -> str:
-    """Operator word for a feed chip: live, stale, unavailable, or not connected."""
-    freshness = str(row.get("freshness") or "unavailable")
+    """Canonical feed state for a chip. Older freshness words map onto it."""
+    for key in ("state", "freshness"):
+        token = _canonical_token(row.get(key))
+        if token in FEED_STATES:
+            return token
+    freshness = str(row.get("freshness") or "")
     if freshness == "live":
-        return "live"
-    if freshness == "synthetic":
-        return "synthetic"
+        return FEED_OK
     if freshness == "not_connected":
-        return "not connected"
+        return FEED_NOT_CONNECTED
     if freshness in {"amber", "red"} and row.get("as_of") is not None:
-        return "stale"
-    return "unavailable"
+        return FEED_STALE
+    return FEED_UNAVAILABLE
 
 
 def format_age(seconds: float | None, *, daily: bool = False) -> str:
@@ -103,7 +126,7 @@ def _as_of_label(moment: datetime, *, daily: bool) -> str:
             return f"{months[int(month) - 1]} {int(day)}"
         except (ValueError, IndexError):
             return iso
-    return moment.astimezone(desk_timezone()).strftime("%H:%M CT")
+    return format_desk_clock(moment)
 
 
 def _cutoffs_for(source: str, as_of: datetime, now: datetime) -> tuple[str, float]:
@@ -137,6 +160,121 @@ def _cutoffs_for(source: str, as_of: datetime, now: datetime) -> tuple[str, floa
     return "live", age
 
 
+def _as_utc(now: datetime | None) -> datetime:
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _canonical_token(value: Any) -> str:
+    token = str(value or "").strip().lower().replace("_", " ")
+    if token == "not connected":
+        return FEED_NOT_CONNECTED
+    if token in FEED_STATES:
+        return token
+    return ""
+
+
+def _pull_fact(health: dict[str, Any]) -> str:
+    """What the last pull recorded, before age is applied.
+
+    ``pull_state`` is that fact. Older rows stored it in ``state``.
+    A raw ``stale`` pull means the refresh failed and the last good sample
+    was kept. It is not yet the canonical state.
+    """
+    raw = health.get("pull_state")
+    if raw is None or str(raw).strip() == "":
+        raw = health.get("state")
+    token = _canonical_token(raw)
+    if token:
+        return token
+    return FEED_UNAVAILABLE
+
+
+def sample_is_current(source: str, as_of: datetime, now: datetime | None = None) -> bool:
+    """True when this sample is still inside the feed's live window."""
+    freshness, _age = _cutoffs_for(source, as_of, _as_utc(now))
+    return freshness == "live"
+
+
+def resolve_feed_state(
+    source: str,
+    *,
+    store: Any | None = None,
+    now: datetime | None = None,
+) -> str:
+    """The one feed state for ``source``. Always one of ``FEED_STATES``."""
+    store = store or get_store()
+    moment = _as_utc(now)
+    health = store.health_for(source) or {}
+    pull = _pull_fact(health)
+    if store.mode() == "synthetic" or pull == FEED_SYNTHETIC:
+        return FEED_SYNTHETIC
+    if pull == FEED_NOT_CONNECTED:
+        return FEED_NOT_CONNECTED
+    as_of = as_of_for_source(store, source, quality=QUALITY_GOOD)
+    if as_of is None:
+        return FEED_UNAVAILABLE
+    current = sample_is_current(source, as_of, moment)
+    # A successful pull is not a retain, even if an older flag is still on the row.
+    refresh_failed = pull != FEED_OK and (
+        pull in {FEED_STALE, FEED_RETAINED, FEED_UNAVAILABLE} or bool(health.get("retained"))
+    )
+    if refresh_failed:
+        return FEED_STALE if not current else FEED_RETAINED
+    if not current:
+        return FEED_STALE
+    return FEED_OK
+
+
+def reading_state(
+    source: str,
+    as_of: datetime | None,
+    *,
+    store: Any | None = None,
+    now: datetime | None = None,
+) -> str:
+    """State of one derived input. A feed that is not ok cannot contribute a number."""
+    state = resolve_feed_state(source, store=store, now=now)
+    if state != FEED_OK:
+        return state
+    if as_of is None:
+        return FEED_UNAVAILABLE
+    if not sample_is_current(source, as_of, now):
+        return FEED_STALE
+    return FEED_OK
+
+
+def health_sources(store: Any, *, now: datetime | None = None) -> dict[str, str]:
+    """Canonical state for every feed the health file and the chips report."""
+    moment = _as_utc(now)
+    ordered = [source for _name, source in FEED_ORDER]
+    for row in store.health():
+        source = str(row.get("source") or "")
+        if source and source not in ordered:
+            ordered.append(source)
+    return {source: resolve_feed_state(source, store=store, now=moment) for source in ordered}
+
+
+def publish_feed_states(store: Any, *, now: datetime | None = None) -> dict[str, str]:
+    """Write the canonical state onto health rows. ``pull_state`` stays the pull fact."""
+    moment = _as_utc(now)
+    staged = [dict(row) for row in store.health()]
+    for item in staged:
+        if not str(item.get("pull_state") or "").strip():
+            item["pull_state"] = item.get("state") or FEED_UNAVAILABLE
+    store.set_health(staged)
+    states = health_sources(store, now=moment)
+    for item in staged:
+        source = str(item.get("source") or "")
+        if source:
+            item["state"] = states.get(source, FEED_UNAVAILABLE)
+    store.set_health(staged)
+    return states
+
+
 def as_of_for_source(store: Any, source: str, *, quality: str = QUALITY_GOOD) -> datetime | None:
     times: list[datetime] = []
     for spec in catalog().values():
@@ -156,77 +294,35 @@ def evaluate_source(
     store: Any | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Freshness for one public feed, computed at display time."""
+    """One public feed at display time. ``state`` is ``resolve_feed_state``."""
     store = store or get_store()
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    else:
-        now = now.astimezone(timezone.utc)
-
+    moment = _as_utc(now)
+    state = resolve_feed_state(source, store=store, now=moment)
     health = store.health_for(source) or {}
-    raw_state = str(health.get("state") or "unavailable")
     names = {src: name for name, src in FEED_ORDER}
-    name = names.get(source, source)
-    retained = bool(health.get("retained")) or raw_state == "stale"
     message = str(health.get("message") or "")
-
-    if source == "pjm" and raw_state not in {"ok", "synthetic", "stale"}:
-        return {
-            "source": source,
-            "name": name,
-            "freshness": "not_connected",
-            "as_of": None,
-            "as_of_label": "",
-            "age_seconds": None,
-            "age_label": "",
-            "daily": False,
-            "retained": False,
-            "message": message,
-        }
-    quality = QUALITY_SYNTHETIC if raw_state == "synthetic" else QUALITY_GOOD
-    as_of = as_of_for_source(store, source, quality=quality)
+    quality = QUALITY_SYNTHETIC if state == FEED_SYNTHETIC else QUALITY_GOOD
+    as_of = None
+    if state not in {FEED_UNAVAILABLE, FEED_NOT_CONNECTED}:
+        as_of = as_of_for_source(store, source, quality=quality)
     daily = source == "eia"
-    if raw_state == "unavailable" and as_of is not None:
-        # An older pull marked the feed down without deleting the samples.
-        raw_state = "stale"
-        retained = True
-        if "refresh failed" not in message:
-            message = "refresh failed, showing last good"
-    if raw_state == "unavailable" or as_of is None:
-        return {
-            "source": source,
-            "name": name,
-            "freshness": "unavailable",
-            "as_of": None,
-            "as_of_label": "",
-            "age_seconds": None,
-            "age_label": "",
-            "daily": daily,
-            "retained": False,
-            "message": message,
-        }
-    if raw_state == "synthetic":
-        freshness, age = "synthetic", (now - as_of.astimezone(timezone.utc)).total_seconds()
-    else:
-        freshness, age = _cutoffs_for(source, as_of, now)
-        # A failed refresh is not live, even when the last sample is still inside the live window.
-        if raw_state == "stale" and freshness == "live":
-            freshness = "amber"
+    age = None if as_of is None else (moment - as_of.astimezone(timezone.utc)).total_seconds()
     return {
         "source": source,
-        "name": name,
-        "freshness": freshness,
+        "name": names.get(source, source),
+        "state": state,
+        "freshness": state,
         "as_of": as_of,
-        "as_of_label": _as_of_label(as_of, daily=daily),
+        "as_of_label": "" if as_of is None else _as_of_label(as_of, daily=daily),
         "age_seconds": age,
-        "age_label": format_age(age, daily=daily),
+        "age_label": "" if age is None else format_age(age, daily=daily),
         "daily": daily,
-        "retained": retained or raw_state == "stale",
+        "retained": state == FEED_RETAINED,
         "message": message,
     }
 
 
 def evaluate_all(*, store: Any | None = None, now: datetime | None = None) -> list[dict[str, Any]]:
     store = store or get_store()
+    publish_feed_states(store, now=now)
     return [evaluate_source(source, store=store, now=now) for _label, source in FEED_ORDER]

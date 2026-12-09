@@ -114,11 +114,13 @@ def system_prompt(now: datetime | None = None) -> str:
         "Do not call query_pi_tag with start=now and end=now.\n"
         "query_pi_tag is only for a range. Resolve 'last hour' from this clock "
         "into absolute UTC with start before end. One call per tag.\n"
-        "A missing, zero-width, or very narrow window is answered with the latest "
-        "stored sample. Report that sample. Do not say it is unavailable.\n"
+        "A missing or zero-width window is the latest sample only when the tool "
+        "returns a value.\n"
         f"Known tags: {names}\n"
-        "If a tool result says source unavailable or no stored sample, say that "
-        "and do not supply a number."
+        "If a tool result says the feed is down, stale, retained, unavailable, "
+        "not connected, or synthetic, say that and do not give a number. "
+        "Do not fill a number in from another tag or another feed. "
+        "Do not present a stale value as current."
     )
 
 

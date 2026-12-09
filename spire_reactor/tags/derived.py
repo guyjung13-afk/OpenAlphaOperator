@@ -12,6 +12,7 @@ from spire_reactor.tags.schema import (
     format_period_date,
     utc_now,
 )
+from spire_reactor.tags.staleness import FEED_OK, reading_state, resolve_feed_state
 from spire_reactor.tags.store import TagSample, get_store
 
 HOUSTON_ENTITY = "HB_HOUSTON"
@@ -63,18 +64,34 @@ def latest_eia_gas(store: Any, *, quality: str = QUALITY_GOOD) -> TagSample | No
     return sample
 
 
-def implied_heat_rate(*, store: Any | None = None, quality: str = QUALITY_GOOD) -> dict[str, Any]:
+def _blocked(name: str, source: str, sample: TagSample | None, store: Any, now: datetime | None) -> str | None:
+    """Name and state when this input must not contribute a number. None when it is ok."""
+    state = reading_state(source, None if sample is None else sample.ts_utc, store=store, now=now)
+    if state == FEED_OK:
+        return None
+    return f"{name} {state}"
+
+
+def implied_heat_rate(
+    *,
+    store: Any | None = None,
+    quality: str = QUALITY_GOOD,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """Houston LMP (USD/MWh) / the newest Henry Hub period (USD/MMBtu) → MMBtu/MWh."""
     store = store or get_store()
     houston = _sample(store, houston_lmp_tag(), quality=quality)
     henry = latest_eia_gas(store, quality=quality)
     gas_date = gas_period_label(henry.ts_utc if henry else None)
     label = f"Houston LMP ÷ Henry Hub (EIA, {gas_date})"
-    missing: list[str] = []
-    if houston is None:
-        missing.append("Houston LMP")
-    if henry is None:
-        missing.append("Henry Hub")
+    missing = [
+        item
+        for item in (
+            _blocked("Houston LMP", "ercot", houston, store, now),
+            _blocked("Henry Hub", "eia", henry, store, now),
+        )
+        if item
+    ]
     if missing:
         return {
             "ok": False,
@@ -110,16 +127,24 @@ def implied_heat_rate(*, store: Any | None = None, quality: str = QUALITY_GOOD) 
     }
 
 
-def houston_north_spread(*, store: Any | None = None, quality: str = QUALITY_GOOD) -> dict[str, Any]:
+def houston_north_spread(
+    *,
+    store: Any | None = None,
+    quality: str = QUALITY_GOOD,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """HB_HOUSTON minus HB_NORTH, USD/MWh."""
     store = store or get_store()
     houston = _sample(store, houston_lmp_tag(), quality=quality)
     north = _sample(store, north_lmp_tag(), quality=quality)
-    missing: list[str] = []
-    if houston is None:
-        missing.append("Houston LMP")
-    if north is None:
-        missing.append("North LMP")
+    missing = [
+        item
+        for item in (
+            _blocked("Houston LMP", "ercot", houston, store, now),
+            _blocked("North LMP", "ercot", north, store, now),
+        )
+        if item
+    ]
     label = "Houston–North hub spread"
     if missing:
         return {
@@ -149,8 +174,20 @@ def _value_at(store: Any, tag: str, at: datetime, *, quality: str = QUALITY_GOOD
     return sample
 
 
-def implied_heat_rate_at(at: datetime, *, store: Any | None = None, quality: str = QUALITY_GOOD) -> float | None:
+def _feeds_ok(store: Any, sources: tuple[str, ...], now: datetime | None) -> bool:
+    return all(resolve_feed_state(source, store=store, now=now) == FEED_OK for source in sources)
+
+
+def implied_heat_rate_at(
+    at: datetime,
+    *,
+    store: Any | None = None,
+    quality: str = QUALITY_GOOD,
+    now: datetime | None = None,
+) -> float | None:
     store = store or get_store()
+    if not _feeds_ok(store, ("ercot", "eia"), now):
+        return None
     houston = _value_at(store, houston_lmp_tag(), at, quality=quality)
     henry = _value_at(store, eia_price_tag(), at, quality=quality)
     if houston is None or henry is None or float(henry.value) == 0:
@@ -158,8 +195,16 @@ def implied_heat_rate_at(at: datetime, *, store: Any | None = None, quality: str
     return float(houston.value) / float(henry.value)
 
 
-def houston_north_spread_at(at: datetime, *, store: Any | None = None, quality: str = QUALITY_GOOD) -> float | None:
+def houston_north_spread_at(
+    at: datetime,
+    *,
+    store: Any | None = None,
+    quality: str = QUALITY_GOOD,
+    now: datetime | None = None,
+) -> float | None:
     store = store or get_store()
+    if not _feeds_ok(store, ("ercot",), now):
+        return None
     houston = _value_at(store, houston_lmp_tag(), at, quality=quality)
     north = _value_at(store, north_lmp_tag(), at, quality=quality)
     if houston is None or north is None:

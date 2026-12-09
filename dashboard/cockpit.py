@@ -45,12 +45,19 @@ from spire_reactor.tags.schema import (
     ercot_eea_tag,
     ercot_lmp_tag,
     ercot_prc_tag,
+    format_desk_clock,
     format_period_date,
     key_tags,
     utc_now,
     weather_site,
 )
-from spire_reactor.tags.staleness import evaluate_all, freshness_word
+from spire_reactor.tags.staleness import (
+    FEED_OK,
+    FEED_SYNTHETIC,
+    evaluate_all,
+    freshness_word,
+    resolve_feed_state,
+)
 from spire_reactor.tags.store import get_store
 
 from dashboard.setup_stage import render_integration_status_strip
@@ -78,7 +85,7 @@ def _to_display(value: float, unit: str, tag: str = "") -> float:
 
 
 def _clock(moment: Any) -> str:
-    return moment.astimezone(desk_timezone()).strftime("%H:%M CT")
+    return format_desk_clock(moment)
 
 
 def _tile_label(spec: Any) -> str:
@@ -228,11 +235,16 @@ def _prior_and_ago(store: Any, tag: str, sample: Any, *, quality: str, cadence: 
 
 def _freshness_kind(freshness: str) -> str:
     return {
+        "ok": "badge-green",
         "live": "badge-green",
+        "stale": "badge-amber",
+        "retained": "badge-amber",
         "amber": "badge-amber",
-        "red": "badge-red",
         "synthetic": "badge-amber",
+        "not connected": "badge-muted",
         "not_connected": "badge-muted",
+        "unavailable": "badge-red",
+        "red": "badge-red",
     }.get(freshness, "badge-red")
 
 
@@ -254,8 +266,8 @@ def _feed_chip_html(row: dict[str, Any]) -> str:
         as_of = as_of.rsplit(" ", 1)[0] + " CT"
     age = str(row.get("age_label") or "").strip()
     detail = ""
-    freshness = row.get("freshness")
-    if as_of and freshness not in {"not_connected", "unavailable"}:
+    freshness = str(row.get("state") or row.get("freshness") or "")
+    if as_of and freshness not in {"not_connected", "not connected", "unavailable"}:
         if age and not row.get("daily"):
             detail = f'<span class="chip-asof">{html.escape(as_of)} · {html.escape(age)}</span>'
         else:
@@ -293,38 +305,36 @@ def _ollama_status() -> dict[str, Any]:
 
 
 def _last_good_sample(store: Any, spec: Any, state: str, quality: str) -> Any:
-    """Return the stored sample, including after a failed refresh. None only if there is none."""
-    if state == "not_connected":
+    """Stored sample for an as-of label. None when this feed has nothing to point at."""
+    if state in {"not_connected", "not connected"}:
         return None
     sample = store.latest(spec.tag, quality=quality)
     if sample is None or sample.value is None:
         return None
-    if state in {"ok", "stale", "synthetic"}:
-        return sample
-    if state == "unavailable":
-        return sample
-    return None
+    return sample
 
 
 def _eia_subtitle(sample: Any, health: dict[str, Any], state: str) -> str:
-    retained = state == "stale" or bool(health.get("retained")) or "refresh failed" in str(health.get("message") or "")
-    if state == "unavailable" and sample is not None:
-        retained = True
-    if sample is None or getattr(sample, "value", None) is None:
-        return "EIA daily"
-    if retained:
-        return f"EIA daily · {_period_short(sample.ts_utc)} · refresh failed, showing last good"
+    del sample, health
+    if state == "retained":
+        return "EIA daily · refresh failed"
     return "EIA daily"
 
 
 def _spec_card_html(spec: Any) -> str:
     store = get_store()
     health = store.health_for(spec.source) or {}
-    state = str(health.get("state") or "unavailable")
-    quality = QUALITY_SYNTHETIC if state == "synthetic" else "good"
+    state = resolve_feed_state(spec.source, store=store)
+    quality = QUALITY_SYNTHETIC if state == FEED_SYNTHETIC else "good"
     sample = _last_good_sample(store, spec, state, quality)
     title = _tile_label(spec)
     subtitle = _eia_subtitle(sample, health, state) if spec.source == "eia" else ""
+    if state not in {FEED_OK, FEED_SYNTHETIC}:
+        as_of = ""
+        if sample is not None and sample.ts_utc is not None:
+            as_of = _period_short(sample.ts_utc) if spec.cadence == "daily" else _clock(sample.ts_utc)
+        meta = state if not as_of else f"{state} · {as_of}"
+        return _card_html(title=title, value="—", subtitle=subtitle, meta=meta)
     if sample is None or sample.value is None:
         return _card_html(title=title, value="—", subtitle=subtitle, meta="unavailable")
     prefix = "SYNTHETIC " if sample.quality == QUALITY_SYNTHETIC else ""
@@ -651,7 +661,7 @@ def _lmp_threshold_chart(*, height: int = 352) -> None:
         }
     )
     chart = px.line(frame, x="time", y="USD/MWh")
-    chart.update_traces(line={"width": 2, "color": "#0f172a"}, hovertemplate="%{x|%H:%M}<br>%{y:.2f} USD/MWh<extra></extra>")
+    chart.update_traces(line={"width": 2, "color": "#0f172a"}, hovertemplate="%{x|%H:%M %Z}<br>%{y:.2f} USD/MWh<extra></extra>")
     chart.add_hline(
         y=LMP_THRESHOLD_USD,
         line_dash="dot",
@@ -696,24 +706,15 @@ def _status_chip(name: str, kind: str, state: str, detail: str = "") -> str:
     )
 
 
-def _grid_age(observed: Any) -> tuple[str, str, str]:
-    """Badge class, live/stale word, and clock for one ERCOT grid reading."""
-    if not isinstance(observed, datetime):
-        return "badge-red", "unavailable", ""
-    moment = observed if observed.tzinfo is not None else observed.replace(tzinfo=timezone.utc)
-    age = (utc_now() - moment.astimezone(timezone.utc)).total_seconds()
-    as_of = _clock(moment)
-    if age > 60 * 60:
-        return "badge-red", "stale", as_of
-    if age > 15 * 60:
-        return "badge-amber", "stale", as_of
-    return "badge-green", "live", as_of
-
-
 def _grid_pills_html() -> str:
-    snapshot = load_grid_snapshot() or {}
+    """PRC and EEA use the ERCOT feed state. They do not keep a second clock."""
     store = get_store()
-    quality = QUALITY_SYNTHETIC if store.mode() == "synthetic" else "good"
+    feed_state = resolve_feed_state("ercot", store=store)
+    if feed_state != FEED_OK:
+        kind = _freshness_kind(feed_state)
+        return _status_chip("PRC", kind, feed_state) + _status_chip("EEA", kind, feed_state)
+    snapshot = load_grid_snapshot() or {}
+    quality = "good"
     prc_sample = store.latest(ercot_prc_tag(), quality=quality)
     eea_sample = store.latest(ercot_eea_tag(), quality=quality)
     prc = snapshot.get("prc_mw")
@@ -726,15 +727,12 @@ def _grid_pills_html() -> str:
     if observed is None:
         times = [row.ts_utc for row in (prc_sample, eea_sample) if row is not None]
         observed = max(times) if times else None
-    age_kind, age_word, as_of = _grid_age(observed) if observed is not None else ("badge-red", "unavailable", "")
+    as_of = _clock(observed) if isinstance(observed, datetime) else ""
     if isinstance(prc, (int, float)):
         prc_detail = f"{float(prc):,.0f} MW"
         if as_of:
             prc_detail = f"{prc_detail} · {as_of}"
-        if observed is None:
-            prc_chip = _status_chip("PRC", "badge-amber", "stale", prc_detail)
-        else:
-            prc_chip = _status_chip("PRC", age_kind, age_word, prc_detail)
+        prc_chip = _status_chip("PRC", "badge-green", FEED_OK, prc_detail)
     else:
         prc_chip = _status_chip("PRC", "badge-red", "unavailable")
     try:
@@ -753,15 +751,12 @@ def _grid_pills_html() -> str:
     if level is None:
         eea_chip = _status_chip("EEA", "badge-red", "unavailable")
     elif level >= 2:
-        detail = as_of
-        eea_chip = _status_chip("EEA", "badge-red", condition, detail)
-    elif age_word == "stale":
-        detail = f"{condition} · {as_of}" if as_of else condition
-        eea_chip = _status_chip("EEA", age_kind, "stale", detail)
+        eea_chip = _status_chip("EEA", "badge-red", condition, as_of)
     elif level == 1:
         eea_chip = _status_chip("EEA", "badge-amber", condition, as_of)
     else:
-        eea_chip = _status_chip("EEA", "badge-green", "live", f"{condition} · {as_of}" if as_of else condition)
+        detail = f"{condition} · {as_of}" if as_of else condition
+        eea_chip = _status_chip("EEA", "badge-green", FEED_OK, detail)
     return prc_chip + eea_chip
 
 
@@ -874,8 +869,9 @@ def _render_query_result(result: dict[str, Any]) -> None:
             continue
         if name not in {"query_pi_tag", "latest_pi_tag"}:
             continue
-        if payload.get("source_state") == "unavailable" or payload.get("error") == "source unavailable":
-            st.warning(f"{payload.get('tag')}: source unavailable")
+        source_state = str(payload.get("source_state") or "")
+        if source_state not in {"", "ok"} and not payload.get("points"):
+            st.warning(str(payload.get("message") or payload.get("error") or f"{payload.get('tag')}: {source_state}"))
             continue
         if payload.get("error") and not payload.get("points"):
             st.warning(f"{payload.get('tag')}: {payload.get('error')}")
