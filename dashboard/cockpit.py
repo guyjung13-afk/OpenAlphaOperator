@@ -382,7 +382,7 @@ def _radar_status_html(radar: dict[str, Any], *, show: bool, now: datetime | Non
     as_of = None
     age_min = None
     if moment is not None:
-        as_of = moment.astimezone(desk_timezone()).strftime("%H:%M CT")
+        as_of = format_desk_clock(moment)
         clock = now or utc_now()
         age_min = max(0, int((clock - moment.astimezone(timezone.utc)).total_seconds() // 60))
     precip = radar.get("precip_in_view")
@@ -1070,11 +1070,18 @@ def _calculator() -> None:
                 )
 
 
+def _zone_caption(moment: datetime | None = None) -> str:
+    """Standing label. The instant's abbreviation is CST or CDT, never CT."""
+    local = (moment or utc_now()).astimezone(desk_timezone())
+    label = local.tzname() or local.strftime("%Z")
+    return f"Public feeds · times in {label}."
+
+
 def render_cockpit() -> None:
     """Public-tag desk. Works with no model, no Temporal, and no Docker."""
     _ensure_feeds()
     st.title("Real Time Desk")
-    st.caption("Public feeds · times in CT.")
+    st.caption(_zone_caption())
     with st.sidebar:
         st.markdown("### Desk")
         st.checkbox("Auto refresh (60s)", value=True, key="auto_refresh")

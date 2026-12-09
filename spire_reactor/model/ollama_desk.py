@@ -24,14 +24,15 @@ from spire_reactor.tags.schema import catalog, desk_timezone, desk_timezone_name
 from spire_reactor.tags.staleness import FEED_OK, FEED_ORDER, resolve_feed_state
 from spire_reactor.tags.store import TagStore, get_store
 
-# One scan. Clocks, HE numbers, and dates are not readings. A leftover number is.
+# One scan. Clocks, HE numbers, and dates are not readings. A leftover number keeps its sign.
+# A hyphen after a digit is a range, not a minus.
 _READING = re.compile(
     r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?"
     r"(?:\s*[ap]m)?(?:\s*(?:cst|cdt|ct|est|edt|et|utc|gmt))?"
     r"|\bhe\s*\d{1,2}\b"
     r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{4})?\b"
     r"|\b\d{4}-\d{2}-\d{2}\b"
-    r"|(?P<num>\d+(?:\.\d+)?)",
+    r"|(?<!\d)(?P<num>-?\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _FEED_NAMES = {"eia": "EIA", "ercot": "ERCOT", "pjm": "PJM", "open-meteo": "Weather"}
@@ -242,10 +243,17 @@ def _call_source(call: dict[str, Any]) -> str | None:
 
 
 def _backed(reading: str, numbers: list[float]) -> bool:
+    """True when this signed reading matches a tool number. The minus stays on the value."""
+    token = reading.strip()
+    negative = token.startswith("-")
+    if negative:
+        token = token[1:]
     try:
-        value = float(reading)
+        value = float(token)
     except ValueError:
         return False
+    if negative:
+        value = -value
     return any(abs(value - number) <= 1e-6 * max(1.0, abs(number)) for number in numbers)
 
 

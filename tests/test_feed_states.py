@@ -222,7 +222,40 @@ def test_ordinary_hours_are_not_shifted_by_the_repeated_hour_rule():
     )
     assert summer[0]["ts"] == datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc)
     assert winter[0]["ts"] == datetime(2026, 11, 2, 8, 0, tzinfo=timezone.utc)
-    assert format_desk_clock(datetime(2026, 7, 15, 20, 0, tzinfo=timezone.utc)) == "15:00 CT"
+    assert format_desk_clock(datetime(2026, 7, 15, 20, 0, tzinfo=timezone.utc)) == "15:00 CDT"
+
+
+@pytest.mark.unit
+def test_ordinary_hours_show_cst_or_cdt_never_bare_ct():
+    """Guy's ruling: a normal winter hour is CST and a normal summer hour is CDT."""
+    summer = datetime(2026, 7, 15, 20, 0, tzinfo=timezone.utc)
+    winter = datetime(2026, 12, 8, 2, 55, tzinfo=timezone.utc)
+    summer_clock = format_desk_clock(summer)
+    winter_clock = format_desk_clock(winter)
+    assert summer_clock == "15:00 CDT"
+    assert winter_clock == "20:55 CST"
+    assert " CT" not in summer_clock
+    assert " CT" not in winter_clock
+
+    from dashboard.cockpit import _radar_status_html, _zone_caption
+
+    for moment, label in ((summer, "15:00 CDT"), (winter, "20:55 CST")):
+        html = _radar_status_html(
+            {
+                "ok": True,
+                "source": "rainviewer",
+                "observed_at": moment.isoformat(),
+                "precip_in_view": False,
+            },
+            show=True,
+            now=moment,
+        )
+        assert f"as of {label}" in html
+        assert " CT" not in html
+    assert _zone_caption(summer) == "Public feeds · times in CDT."
+    assert _zone_caption(winter) == "Public feeds · times in CST."
+    assert " CT" not in _zone_caption(summer)
+    assert " CT" not in _zone_caption(winter)
 
 
 @pytest.mark.unit

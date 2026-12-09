@@ -179,6 +179,61 @@ def test_backed_reading_from_an_ok_feed_passes_through():
     assert result["calls"][0]["result"]["aggregate_value"] == pytest.approx(40.0)
 
 
+def _houston_store(value: float) -> TagStore:
+    store = TagStore()
+    store.set_mode("live")
+    store.set_health(
+        [
+            _health("eia", "ok"),
+            _health("ercot", "ok"),
+            _health("open-meteo", "unavailable"),
+            _health("pjm", "not_connected"),
+        ]
+    )
+    store.upsert([_sample(HOUSTON_TAG, "ercot", FIXED - timedelta(minutes=5), value)])
+    return store
+
+
+def _houston_chat(answer: str):
+    def chat(messages: list[dict]) -> dict:
+        if not any(item.get("role") == "tool" for item in messages):
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "latest_pi_tag", "arguments": {"tag": HOUSTON_TAG}}}
+                ],
+            }
+        return {"role": "assistant", "content": answer, "tool_calls": []}
+
+    return chat
+
+
+@pytest.mark.unit
+def test_negative_lmp_passes_when_it_matches_the_tool():
+    result = ask_desk(
+        "What is the Houston LMP?",
+        _houston_store(-5.20),
+        now=FIXED,
+        chat=_houston_chat("Houston LMP is -5.20"),
+    )
+    assert result["message"] == "Houston LMP is -5.20"
+    assert "no current reading" not in result["message"]
+    assert result["calls"][0]["result"]["aggregate_value"] == pytest.approx(-5.20)
+
+
+@pytest.mark.unit
+def test_wrong_negative_lmp_is_still_caught():
+    result = ask_desk(
+        "What is the Houston LMP?",
+        _houston_store(-5.20),
+        now=FIXED,
+        chat=_houston_chat("Houston LMP is -9.40"),
+    )
+    assert result["message"] == "ERCOT feed is ok; no current reading."
+    assert "-9.40" not in result["message"]
+
+
 @pytest.mark.unit
 def test_fold_twins_pushed_through_the_store_keep_utc_order():
     fold0 = datetime(2026, 11, 1, 1, 30, tzinfo=CT, fold=0)

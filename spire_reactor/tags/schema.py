@@ -75,12 +75,10 @@ def format_local(moment: datetime) -> str:
 
 
 def format_desk_clock(moment: datetime) -> str:
-    """Desk clock. A repeated daylight-saving hour keeps CDT and CST distinct."""
+    """Desk clock. Each instant is CST or CDT, including a repeated hour."""
     local = moment.astimezone(desk_timezone())
-    other = local.replace(fold=0 if local.fold else 1)
-    if other.utcoffset() != local.utcoffset():
-        return local.strftime("%H:%M %Z")
-    return local.strftime("%H:%M CT")
+    label = local.tzname() or local.strftime("%Z")
+    return f"{local.strftime('%H:%M')} {label}"
 
 
 def format_period_date(moment: datetime) -> str:
