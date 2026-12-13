@@ -11,6 +11,8 @@ Nothing here performs I/O.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, TypedDict, runtime_checkable
@@ -20,7 +22,10 @@ from typing import Any, Protocol, TypedDict, runtime_checkable
 # --------------------------------------------------------------------------
 
 CONNECTOR_KINDS = frozenset({"public", "file", "lake", "sql", "stream"})
-FEED_STATES = frozenset({"ok", "stale", "retained", "unavailable", "not connected", "synthetic"})
+# Pull states: what a connector's fetch() reports (ingest/desk_pull.py).
+PULL_STATES = frozenset({"ok", "stale", "unavailable", "not_connected", "synthetic"})
+# Display states: what tags/staleness.py derives per render. Not a connector's job.
+DISPLAY_STATES = frozenset({"ok", "stale", "retained", "unavailable", "not connected", "synthetic"})
 
 
 class FeedSample(TypedDict):
@@ -46,7 +51,11 @@ class FeedResult(TypedDict, total=False):
 
 @runtime_checkable
 class Connector(Protocol):
-    """One data source. A failed pull returns ok=False and no samples; it never raises."""
+    """
+    One data source. A failed pull returns ok=False and no samples; it never raises.
+
+    ``fetch`` takes no arguments; a connector reads its own config and keys.
+    """
 
     id: str
     kind: str
@@ -64,8 +73,12 @@ def feed_result_problems(result: Any) -> list[str]:
     if not isinstance(result.get("ok"), bool):
         problems.append("ok is not a bool")
     state = result.get("state")
-    if state not in FEED_STATES:
-        problems.append(f"state {state!r} is not a feed state")
+    if state not in PULL_STATES:
+        problems.append(f"state {state!r} is not a pull state")
+    elif result.get("ok") is True and state != "ok":
+        problems.append(f"ok=True with state {state!r}")
+    elif result.get("ok") is False and state == "ok":
+        problems.append("ok=False with state 'ok'")
     samples = result.get("samples")
     if not isinstance(samples, list):
         problems.append("samples is not a list")
@@ -79,10 +92,15 @@ def feed_result_problems(result: Any) -> list[str]:
         moment = row.get("ts")
         if not isinstance(moment, datetime) or moment.tzinfo is None:
             problems.append(f"sample {i} ts is not timezone-aware")
-        if not isinstance(row.get("value"), (int, float)) or isinstance(row.get("value"), bool):
-            problems.append(f"sample {i} value is not a number")
-        if not str(row.get("tag") or "").count(".") == 2:
+        value = row.get("value")
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            problems.append(f"sample {i} value is not a finite number")
+        parts = str(row.get("tag") or "").split(".")
+        if len(parts) != 3 or not all(part.strip() for part in parts):
             problems.append(f"sample {i} tag is not FAMILY.ENTITY.VARIABLE")
+        for key in ("unit", "quality"):
+            if not isinstance(row.get(key), str):
+                problems.append(f"sample {i} {key} is missing")
     return problems
 
 
@@ -96,14 +114,17 @@ class ModelAdapter(Protocol):
     """
     A local chat model with tool calling.
 
-    ``chat`` takes the message list and tool schemas and returns one assistant
-    message: {"content": str, "tool_calls": [...]} in Ollama's shape.
+    ``chat`` takes the message list and returns one assistant message,
+    {"content": str, "tool_calls": [...]}, in Ollama's shape. This is the
+    exact signature ``ask_desk(chat=...)`` calls today, so ``adapter.chat``
+    plugs in unchanged. The adapter binds its tool schemas itself (the
+    Ollama adapter sends ``ollama_desk.TOOLS``).
     The base model and a LoRA build are both adapters; the desk does not care which.
     """
 
     name: str
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]: ...
+    def chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
 # --------------------------------------------------------------------------
@@ -181,12 +202,22 @@ DESK_ACTIONS: dict[str, dict[str, Any]] = {
 }
 
 
-def desk_action_problems(name: str, params: dict[str, Any] | None) -> list[str]:
-    """Check a model-proposed action against the allowlist. Empty means allowed."""
-    spec = DESK_ACTIONS.get(name)
-    if spec is None:
+def desk_action_problems(name: Any, params: Any) -> list[str]:
+    """
+    Check a model-proposed action against the allowlist. Empty means allowed.
+
+    Never raises: malformed model output is refused, not an error. Free-text
+    params are checked for shape only; step 3 runs them through the answer
+    guard before they render.
+    """
+    if not isinstance(name, str) or name not in DESK_ACTIONS:
         return [f"action {name!r} is not on the desk allowlist"]
-    given = dict(params or {})
+    spec = DESK_ACTIONS[name]
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        return [f"{name}: parameters must be an object, got {type(params).__name__}"]
+    given = dict(params)
     allowed = spec["params"]
     problems: list[str] = []
     for key in given:

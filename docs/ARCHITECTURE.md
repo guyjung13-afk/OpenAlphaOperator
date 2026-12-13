@@ -12,7 +12,7 @@ Five rules hold across every layer:
 1. **No number without a source.** A value on screen or in a model answer traces to a stored sample with a timestamp. A failed feed shows `source unavailable` and no number.
 2. **Local first.** Data, model, logs, and UI run on one box. A lost WAN degrades freshness, not function.
 3. **Records first.** Ingest, model calls, tool calls, and UI actions are logged before they count.
-4. **The model acts only through an allowlist.** It can read tags and change what the desk shows. It cannot write files, run commands, or reach the network.
+4. **The model acts only through an allowlist.** It can read tags and change what the desk shows. It cannot write files, run commands, or reach the network itself. The one allowlisted action that causes network traffic is `refresh_feeds`. It asks the desk to run its normal public-feed pull, the same pull the 60-second timer already runs, and it can't name a host or a URL.
 5. **Public data only in v1.** No Snowflake and no private or AlphaGen material. Enterprise sources plug in through the connector contract later; none ship in v1.
 
 ## Layers
@@ -57,9 +57,9 @@ flowchart LR
 
 ### 1. Sources and connectors
 
-**Built.** `spire_reactor/ingest/desk_pull.py` pulls four public feeds in parallel and turns each into one feed result dict: `source`, `ok`, `state`, `message`, `samples`. ERCOT grid conditions (PRC reserves, EEA level) come from `ingest/ercot_grid.py`. A failed pull returns `ok=False` and no samples. The last good samples are retained and marked `retained`, never shown as live.
+**Built.** `spire_reactor/ingest/desk_pull.py` pulls four public feeds in parallel and turns each into one feed result dict: `source`, `ok`, `state`, `message`, `samples`. ERCOT grid conditions (PRC reserves, EEA level) come from `ingest/ercot_grid.py`. A failed pull returns `ok=False` and no samples. Pull states are `ok`, `stale`, `unavailable`, `not_connected`, and `synthetic`. If a feed that already has good samples fails, `_retain_last_good` sets its pull state to `stale` with `retained: True`, drops the new samples, and keeps the earlier points in the store. `tags/staleness.py` then shows those points under the display state `retained`, never as live.
 
-**Planned (step 2).** That dict becomes the formal `Connector` contract in `spire_reactor/contracts.py`. A connector has an `id`, a `kind` (`public`, `file`, `lake`, `sql`, `stream`) and a `fetch()` that returns a `FeedResult`. `feed_result_problems()` checks any result before it reaches the store. A registry replaces the hardcoded job table in `_pull_feeds`, and the four public feeds register first.
+**Planned (step 2).** That dict becomes the formal `Connector` contract in `spire_reactor/contracts.py`. A connector has an `id`, a `kind` (`public`, `file`, `lake`, `sql`, `stream`) and a no-argument `fetch()` that returns a `FeedResult` with a pull state from `PULL_STATES`. Display states (`DISPLAY_STATES`) stay the job of `tags/staleness.py`. `feed_result_problems()` checks any result before it reaches the store. A registry replaces the hardcoded job table in `_pull_feeds`, and the four public feeds register first.
 
 The first non-public connector is a **file drop**: Parquet or CSV files placed in a local folder, mapped to tags by a small YAML manifest. It's the stand-in for a customer data lake. It proves the seam with no vendor SDK and no credentials.
 
@@ -89,8 +89,8 @@ The live push uses Streamlit's existing 60-second fragment for v1, with no new i
 
 **Planned (step 3).**
 
-- **`ModelAdapter`** (contract in `contracts.py`). The Ollama base model and the fine-tuned LoRA build are both adapters, so swapping them is a config change.
-- **Desk actions.** The model gets a fourth tool family: the actions in `DESK_ACTIONS`, which are `show_view`, `open_history`, `pin_query`, `raise_banner`, `acknowledge_signal`, and `refresh_feeds`. `desk_action_problems()` checks every proposed action. An action off the list is refused and logged. Nothing on the list can trade, write arbitrary files, run commands, or call the network.
+- **`ModelAdapter`** (contract in `contracts.py`). Its `chat(messages)` has the exact signature of the hook `ask_desk(chat=...)` calls today, and the adapter binds its own tool schemas. The Ollama base model and the fine-tuned LoRA build are both adapters, so swapping them is a config change.
+- **Desk actions.** The model gets a fourth tool family: the actions in `DESK_ACTIONS`, which are `show_view`, `open_history`, `pin_query`, `raise_banner`, `acknowledge_signal`, and `refresh_feeds`. `desk_action_problems()` checks every proposed action. An action off the list is refused and logged. Nothing on the list can trade, write arbitrary files, run commands, or call an arbitrary host. Malformed model output is refused, never raised. Free-text parameters (`raise_banner.message`, `pin_query.name` and `question`) go through the answer guard plus a no-trade-advice check before they render, because the allowlist stops trade actions but not trade words.
 - **Operator in the loop.** Actions that change only the view apply at once. `pin_query` and `acknowledge_signal` act for the operator, so they show as a one-click confirm.
 - **Guard stays last.** Every model message passes the existing answer guard before it renders, whatever adapter produced it.
 
@@ -155,8 +155,8 @@ All of these are in `spire_reactor/contracts.py` and covered by `tests/test_cont
 
 | Contract | Shape | Today's implementation |
 | --- | --- | --- |
-| `Connector` / `FeedResult` | `fetch() -> {source, ok, state, message, samples}` | the feed builders in `ingest/desk_pull.py` |
-| `ModelAdapter` | `chat(messages, tools) -> {content, tool_calls}` | the `chat` hook on `ask_desk` |
+| `Connector` / `FeedResult` | `fetch() -> {source, ok, state, message, samples}`; `ok` is true only when state is `ok` | the feed builders in `ingest/desk_pull.py` |
+| `ModelAdapter` | `chat(messages) -> {content, tool_calls}`; adapter binds its tools | the `chat` hook on `ask_desk` |
 | `AuditSink` / `AuditEvent` | `append(event) -> record`, `verify() -> bool` | planned, step 2 |
 | `Signal` | `source, kind, severity, since_utc, message, evidence` | planned, step 2 |
 | `DESK_ACTIONS` | allowlist with typed params | planned wiring, step 3 |
