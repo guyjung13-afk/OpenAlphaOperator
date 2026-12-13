@@ -1,0 +1,162 @@
+# OpenAlphaOperator architecture
+
+Status: plan of record for the v1 backend, written 2026-12-13 against `main` at `71e2c69`.
+Each part below is marked **Built** (on `main` today) or **Planned** (the step in the build plan that delivers it).
+
+## What the system is
+
+A local appliance on the MS-S1 Max. Public energy and weather data land in a local store, a small local model reads that store and operates the desk, and every action is written to a local audit log. Nothing needs the cloud to run. The model supports the operator's judgment. It never gives trade advice and never takes a control action.
+
+Five rules hold across every layer:
+
+1. **No number without a source.** A value on screen or in a model answer traces to a stored sample with a timestamp. A failed feed shows `source unavailable` and no number.
+2. **Local first.** Data, model, logs, and UI run on one box. A lost WAN degrades freshness, not function.
+3. **Records first.** Ingest, model calls, tool calls, and UI actions are logged before they count.
+4. **The model acts only through an allowlist.** It can read tags and change what the desk shows. It cannot write files, run commands, or reach the network.
+5. **Public data only in v1.** No Snowflake and no private or AlphaGen material. Enterprise sources plug in through the connector contract later; none ship in v1.
+
+## Layers
+
+```mermaid
+flowchart LR
+  subgraph Sources
+    P[Public feeds<br/>Open-Meteo, EIA, ERCOT, PJM]
+    F[File drop<br/>Parquet / CSV]:::planned
+    E[Enterprise adapters<br/>lake, SQL, stream]:::later
+  end
+  subgraph Core
+    C[Connector registry]:::planned
+    S[(Tag store<br/>logs/tag-store.json)]
+    H[Feed state + staleness]
+    G[Signal service<br/>outage + grid]:::planned
+  end
+  subgraph Brain
+    M[Model adapter<br/>qwen3.5:9b / LoRA]
+    A[Agent layer<br/>tools + desk actions]
+    GU[Answer guard]
+  end
+  subgraph Records
+    L[(Audit log<br/>hash-chained JSONL)]:::planned
+  end
+  UI[Streamlit desk]
+  P --> C
+  F --> C
+  E -.-> C
+  C --> S --> H --> G
+  S --> A
+  G --> UI
+  A <--> M
+  A --> GU --> UI
+  A -- desk actions --> UI
+  C --> L
+  A --> L
+  UI --> L
+  classDef planned stroke-dasharray: 4 3
+  classDef later stroke-dasharray: 1 4,color:#888
+```
+
+### 1. Sources and connectors
+
+**Built.** `spire_reactor/ingest/desk_pull.py` pulls four public feeds in parallel and turns each into one feed result dict: `source`, `ok`, `state`, `message`, `samples`. ERCOT grid conditions (PRC reserves, EEA level) come from `ingest/ercot_grid.py`. A failed pull returns `ok=False` and no samples. The last good samples are retained and marked `retained`, never shown as live.
+
+**Planned (step 2).** That dict becomes the formal `Connector` contract in `spire_reactor/contracts.py`. A connector has an `id`, a `kind` (`public`, `file`, `lake`, `sql`, `stream`) and a `fetch()` that returns a `FeedResult`. `feed_result_problems()` checks any result before it reaches the store. A registry replaces the hardcoded job table in `_pull_feeds`, and the four public feeds register first.
+
+The first non-public connector is a **file drop**: Parquet or CSV files placed in a local folder, mapped to tags by a small YAML manifest. It's the stand-in for a customer data lake. It proves the seam with no vendor SDK and no credentials.
+
+**Later (not v1).** Lake (S3/ADLS/Delta/Iceberg), SQL warehouse, and stream (Kafka/MQTT) adapters implement the same contract. Each one lives behind an optional extra, so the base install stays small.
+
+### 2. Tag store
+
+**Built.** `spire_reactor/tags/store.py`. Samples are keyed by tag and UTC instant, so repeated DST hours are kept apart. The store persists to `logs/tag-store.json` (override: `OPENALPHA_TAG_STORE_PATH`). Tag names follow `{FAMILY}.{ENTITY}.{VARIABLE}` (see `docs/PUBLIC_TAGS.md`).
+
+The model reads the store through three tools: `list_tags`, `latest_pi_tag`, and `query_pi_tag`.
+
+**Known limit.** The store keeps 800 points per tag. That's enough for the live desk, but too few for training on months of history.
+
+**Planned (step 4).** Add an append-only history archive (daily Parquet files per family) beside the live cache. That archive becomes the training source.
+
+### 3. Feed state and signals
+
+**Built.** `tags/staleness.py` gives each feed one state per render, using a single shared `now`: `ok`, `stale`, `retained`, `unavailable`, `not connected`, or `synthetic`. Cutoffs are set per feed. `logs/desk.health.json` publishes those states for outside probes.
+
+**Planned (step 2).** A signal service turns state changes into `Signal` records. The kinds are `feed_down`, `feed_stale`, `feed_recovered`, `grid_eea`, and `grid_reserves_low`, with severities `info`, `watch`, and `alert`. Each signal cites its evidence: the tag, the as-of time, and the value that raised it. Signals are written to the audit log and pushed to the desk, which shows them as a banner and a signals view.
+
+The live push uses Streamlit's existing 60-second fragment for v1, with no new infrastructure. A server-sent event stream from the FastAPI app (`spire_reactor/main.py`) is the upgrade path if sub-minute updates are needed.
+
+### 4. Brain: model adapter, agent layer, guard
+
+**Built.** `spire_reactor/model/ollama_desk.py` `ask_desk()` sends a question to a local Ollama model (`qwen3.5:9b`, set by `OLLAMA_MODEL`) with the three tag tools, for up to three tool rounds. It already accepts a `chat` callable, and that's the model seam. The answer guard then replaces any reading that no live tool call backs with a confession naming the feed. It also refuses to substitute one feed's number for another's.
+
+**Planned (step 3).**
+
+- **`ModelAdapter`** (contract in `contracts.py`). The Ollama base model and the fine-tuned LoRA build are both adapters, so swapping them is a config change.
+- **Desk actions.** The model gets a fourth tool family: the actions in `DESK_ACTIONS`, which are `show_view`, `open_history`, `pin_query`, `raise_banner`, `acknowledge_signal`, and `refresh_feeds`. `desk_action_problems()` checks every proposed action. An action off the list is refused and logged. Nothing on the list can trade, write arbitrary files, run commands, or call the network.
+- **Operator in the loop.** Actions that change only the view apply at once. `pin_query` and `acknowledge_signal` act for the operator, so they show as a one-click confirm.
+- **Guard stays last.** Every model message passes the existing answer guard before it renders, whatever adapter produced it.
+
+### 5. Audit log
+
+**Planned (step 2).** `logs/audit/YYYY-MM-DD.jsonl` is append-only. Each record holds `seq`, `ts_utc`, `kind`, `actor`, `action`, `detail`, `prev_hash`, and `hash`. The hash is SHA-256 of the previous hash plus the canonical JSON of the record, which makes the log tamper-evident. `verify()` walks the chain.
+
+What gets logged:
+
+| Kind | When | Detail holds |
+| --- | --- | --- |
+| `ingest` | every pull | per-feed state, sample count, newest as-of |
+| `model_call` | every `ask_desk` | adapter name, question, tool names called, guard outcome |
+| `tool_call` | each tool the model runs | tool, arguments, row count (not the rows) |
+| `desk_action` | each proposed action | action, params, allowed or refused, confirmed by |
+| `signal` | each signal raised or cleared | the `Signal` record |
+| `system` | start, stop, config change | version, model, paths |
+
+Secrets, API keys, and full prompts with keys are never logged. The log is local and private by default, and an export command copies a date range for review.
+
+### 6. UI
+
+**Built.** `dashboard/app.py` runs the setup gate, then `dashboard/cockpit.py`, the Real Time Desk. It has feed chips, cards, the ERCOT grid pills, an LMP threshold chart, radar, the model panel, and pinned queries. It refreshes every 60 s.
+
+**Planned (step 3).** The cockpit reads a `desk_view` state that desk actions set, adds a signals view and an audit view, and renders the model's actions as visible, reversible changes.
+
+## Runtime and hosts
+
+| Host | Role |
+| --- | --- |
+| MS-S1 Max | Serves the desk, the store, Ollama, and the audit log 24/7. Runs no training jobs. |
+| GJUNG-X1 | Training host for the LoRA (`spire_reactor/finetune/`). Produces an adapter artifact and an eval report. |
+
+Merges to `main` and deploys to the Max need Guy's go-ahead. Dewey reviews before merge.
+
+Promoting a model works like this. The X1 trains an adapter. `finetune/eval_compare.py` scores it against the base model on the held-out set and on the Acceptance Bar's 10-question adversarial suite. Only an adapter that beats or matches the base with zero fabricated figures is copied to the Max, and the swap is logged as a `system` audit event.
+
+## Training and monitoring (step 4)
+
+1. **Data.** Build examples from the history archive. `finetune/build_dataset.py` already builds them from live public feeds. Answers are generated from real tool results, so the model learns to cite stored samples and to confess when a feed is down.
+2. **Train.** Run a CPU or iGPU LoRA on the X1 (`finetune/train_lora.py`), keeping the base model small: 7 to 14B, defaulting to `qwen3.5:9b`.
+3. **Evaluate.** Score with a fixed scorecard: tool-call accuracy, numeric agreement with the store, confession rate on down feeds, and zero trade advice. The adversarial suite must score 10/10. Scorecards are saved under `logs/eval/`.
+4. **Monitor in service.** Count guard rewrites, refused actions, and confessions per day from the audit log. A rise means the model is drifting from the data.
+
+## v1 acceptance mapping
+
+| Acceptance Bar test | Covered by |
+| --- | --- |
+| 1. Cold reboot recovery | systemd user service (`deploy/`), Ollama and desk enabled at boot |
+| 2. Offline / WAN outage | local store and model; staleness states; `feed_down` signals |
+| 3. 72-hour health soak | `desk.health.json` probe plus audit `system` events |
+| 4. Adversarial model test | answer guard, action allowlist, step 4 scorecard |
+| 5. Staleness truthfulness | single `now` per render, per-sample freshness, source timestamps on every card |
+
+## Out of scope for v1
+
+Trading or execution recommendations, control actions, paid or proprietary feeds, cloud hosting, multi-GPU fleets, and any private warehouse. The nervous-system work (cache-state translators) is separate stack infrastructure and is not part of this demo.
+
+## Contracts at a glance
+
+All of these are in `spire_reactor/contracts.py` and covered by `tests/test_contracts.py`.
+
+| Contract | Shape | Today's implementation |
+| --- | --- | --- |
+| `Connector` / `FeedResult` | `fetch() -> {source, ok, state, message, samples}` | the feed builders in `ingest/desk_pull.py` |
+| `ModelAdapter` | `chat(messages, tools) -> {content, tool_calls}` | the `chat` hook on `ask_desk` |
+| `AuditSink` / `AuditEvent` | `append(event) -> record`, `verify() -> bool` | planned, step 2 |
+| `Signal` | `source, kind, severity, since_utc, message, evidence` | planned, step 2 |
+| `DESK_ACTIONS` | allowlist with typed params | planned wiring, step 3 |
