@@ -33,7 +33,7 @@ from spire_reactor.tags.schema import (
     utc_now,
     weather_tag,
 )
-from spire_reactor.tags.staleness import health_sources, publish_feed_states
+from spire_reactor.tags.staleness import health_sources, publish_feed_states, reading_state
 from spire_reactor.tags.store import TagSample, get_store
 
 _PULL_LOCK = threading.Lock()
@@ -296,6 +296,27 @@ def _update_signals(states: dict[str, str], store: Any, *, now: datetime) -> Non
         audit_record("signal", "system", "clear", signal_to_dict(signal), now=now)
 
 
+def refresh_signals(store: Any | None = None, *, now: datetime | None = None) -> None:
+    """
+    Re-check signals against the feed states at this moment.
+
+    A pull updates signals, but a feed can age out between pulls. The desk
+    calls this on every render so a feed that went stale since the last pull
+    still raises its banner. Raises on a tracker failure, so the caller can
+    say signals are unavailable rather than show an empty banner.
+    """
+    store = store or get_store()
+    if store.mode() == "synthetic":
+        return
+    moment = now or utc_now()
+    states = health_sources(store, now=moment)
+    change = get_tracker().update(states, store, now=moment)
+    for signal in change["raised"]:
+        audit_record("signal", "system", "raise", signal_to_dict(signal), now=moment)
+    for signal in change["cleared"]:
+        audit_record("signal", "system", "clear", signal_to_dict(signal), now=moment)
+
+
 def summarize(now: datetime | None = None) -> dict[str, Any]:
     store = get_store()
     moment = now or utc_now()
@@ -306,9 +327,15 @@ def summarize(now: datetime | None = None) -> dict[str, Any]:
     for spec in catalog().values():
         state = str(states.get(spec.source) or "unavailable")
         sample = None
-        # A number leaves the store only while the shared state is ok.
+        # A number leaves the store only while its feed is ok and this tag's own
+        # newest sample is inside the live window. One old hub on a fresh feed
+        # reports stale with no value.
         if state == "ok":
-            sample = store.latest(spec.tag, quality=quality)
+            candidate = store.latest(spec.tag, quality=quality)
+            as_of = None if candidate is None else candidate.ts_utc
+            state = reading_state(spec.source, as_of, store=store, now=moment)
+            if state == "ok":
+                sample = candidate
         latest.append(
             {
                 "tag": spec.tag,

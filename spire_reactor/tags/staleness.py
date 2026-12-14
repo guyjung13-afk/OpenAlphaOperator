@@ -129,6 +129,10 @@ def _as_of_label(moment: datetime, *, daily: bool) -> str:
     return format_desk_clock(moment)
 
 
+# A sample stamped more than this far after "now" is a clock or feed fault, not
+# a live reading. It is treated as past the red cutoff, so it never shows as ok.
+FUTURE_TOLERANCE_SEC = 15 * 60
+
 # Live-window cutoffs for connectors registered at run time, in seconds (amber, red).
 _EXTRA_CUTOFFS: dict[str, tuple[float, float]] = {}
 
@@ -144,6 +148,8 @@ def register_cutoffs(source: str, amber_sec: float, red_sec: float) -> None:
 def _cutoffs_for(source: str, as_of: datetime, now: datetime) -> tuple[str, float]:
     """Return (freshness, age_seconds) for a connected feed with a sample."""
     age = (now - as_of.astimezone(timezone.utc)).total_seconds()
+    if age < -FUTURE_TOLERANCE_SEC:
+        return "red", age
     if source in _EXTRA_CUTOFFS:
         amber, red = _EXTRA_CUTOFFS[source]
         if age > red:
@@ -210,6 +216,11 @@ def _pull_fact(health: dict[str, Any]) -> str:
     if token:
         return token
     return FEED_UNAVAILABLE
+
+
+def freshness_for(source: str, as_of: datetime, now: datetime | None = None) -> tuple[str, float]:
+    """(``live`` | ``amber`` | ``red``, age_seconds) for a sample. Public form of the cutoff rules."""
+    return _cutoffs_for(source, as_of, _as_utc(now))
 
 
 def sample_is_current(source: str, as_of: datetime, now: datetime | None = None) -> bool:

@@ -6,7 +6,8 @@ Outage and grid signals for the desk.
 last update, and returns what changed. It raises:
 
   feed_down          a feed that was ok is now unavailable        (alert)
-  feed_stale         a feed that was ok is now stale or retained  (watch)
+  feed_stale         a feed that was ok is now stale or retained  (watch, alert
+                     once its last good reading is past the red cutoff)
   feed_recovered     a feed with an open feed signal is ok again  (info)
   grid_eea           ERCOT EEA level is 1 or higher               (alert)
   grid_reserves_low  ERCOT PRC is under the watch or alert line   (watch/alert)
@@ -36,6 +37,7 @@ from typing import Any
 
 from spire_reactor.contracts import Signal
 from spire_reactor.tags.schema import ercot_eea_tag, ercot_prc_tag
+from spire_reactor.tags.staleness import as_of_for_source, format_age, freshness_for
 
 FEED_FAMILY = "feed"
 _DOWN = {"unavailable"}
@@ -72,6 +74,30 @@ def _utc(moment: datetime | None) -> datetime:
     if moment is None:
         return datetime.now(timezone.utc)
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _last_good(store: Any, source: str, moment: datetime) -> tuple[datetime | None, str]:
+    """Newest good sample time and its cutoff band (live, amber, red)."""
+    try:
+        as_of = as_of_for_source(store, source)
+    except Exception:  # noqa: BLE001 - a store problem reads as no good sample
+        return None, "red"
+    if as_of is None:
+        return None, "red"
+    band, _age = freshness_for(source, as_of, moment)
+    return _utc(as_of), band
+
+
+def describe(signal: Signal, now: datetime | None = None) -> str:
+    """Banner line for a signal. A stale feed names how old its last good reading is, as of ``now``."""
+    last = signal.evidence.get("last_good_utc")
+    if signal.kind == "feed_stale" and last:
+        try:
+            age = (_utc(now) - _utc(datetime.fromisoformat(str(last)))).total_seconds()
+        except ValueError:
+            return signal.message
+        return f"{_feed_label(signal.source)} feed is {signal.evidence.get('state', 'stale')}; last good reading {format_age(age)} ago."
+    return signal.message
 
 
 def signal_to_dict(signal: Signal) -> dict[str, Any]:
@@ -199,20 +225,31 @@ class SignalTracker:
                 kind = "feed_down" if state in _DOWN else "feed_stale" if state in _STALE else ""
                 if not kind:
                     continue
-                if current is not None and current.kind == kind:
+                severity = "alert"
+                last_good: datetime | None = None
+                if kind == "feed_stale":
+                    last_good, band = _last_good(store, source, moment)
+                    severity = "alert" if band == "red" else "watch"
+                if current is not None and current.kind == kind and current.severity == severity:
                     continue
                 if current is None and before != "ok":
                     # Only a change from ok is an outage. A feed that has never
                     # been ok here (no key yet, first boot) shows on its chip,
                     # not as an alert banner.
                     continue
+                evidence: dict[str, Any] = {"state": state, "previous_state": before}
+                message = f"{_feed_label(source)} feed is {state}; no current reading."
+                if last_good is not None:
+                    evidence["last_good_utc"] = last_good.isoformat()
+                    age = format_age((moment - last_good).total_seconds())
+                    message = f"{_feed_label(source)} feed is {state}; last good reading {age} ago."
                 signal = Signal(
                     source=source,
                     kind=kind,
-                    severity="alert" if kind == "feed_down" else "watch",
+                    severity=severity,
                     since_utc=moment if current is None else current.since_utc,
-                    message=f"{_feed_label(source)} feed is {state}; no current reading.",
-                    evidence={"state": state, "previous_state": before},
+                    message=message,
+                    evidence=evidence,
                 )
                 self._open[key] = signal
                 raised.append(signal)

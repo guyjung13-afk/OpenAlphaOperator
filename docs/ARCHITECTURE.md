@@ -66,12 +66,14 @@ flowchart LR
 - **Header break** (bad source, state, or `ok` flag, or a raised exception): the result becomes a failed pull that names the problem and carries no numbers.
 - **Bad rows:** only those rows are dropped. These are the same rows `desk_pull` already skipped (no value, non-finite value, malformed tag). A naive timestamp is read as UTC, as before, and the feed message says how many rows were dropped.
 
-The first non-public connector is the **file drop** (`spire_reactor/ingest/file_drop.py`), the stand-in for a customer data lake. CSV or Parquet files go in the folder named by `OPENALPHA_FILE_DROP_DIR`, and a `manifest.json` maps them to tags. It needs no vendor SDK and no credentials. Its rules:
+The first non-public connector is the **file drop** (`spire_reactor/ingest/file_drop.py`), the stand-in for a customer data lake. CSV or Parquet files go in the folder named by `OPENALPHA_FILE_DROP_DIR`, and a `manifest.json` maps them to tags. It needs no vendor SDK and no credentials. **In v1 the drop folder holds public or sample data only.** It shows the shape a customer lake will plug into; it is not a place for confidential data yet. Its rules:
 
 - No folder set means it isn't pulled at all, and the health file is unchanged.
 - File paths can't escape the folder.
 - A dataset can't use a public tag or family (`WX`, `EIA`, `ERCOT`, `PJM`), so a file can never stand in for a live feed.
 - Bad rows are skipped and counted, never filled in.
+- A file over `OPENALPHA_FILE_DROP_MAX_MB` (default 50) is refused before it is read.
+- Parquet reads need `pyarrow`, which is pinned in `requirements.txt`.
 - `stale_after_hours` sets the source's live window through `staleness.register_cutoffs`.
 - Its tags join the catalog through `schema.register_source_specs`, so the model's three tools read them like any other tag.
 
@@ -89,14 +91,14 @@ The model reads the store through three tools: `list_tags`, `latest_pi_tag`, and
 
 ### 3. Feed state and signals
 
-**Built.** `tags/staleness.py` gives each feed one state per render, using a single shared `now`: `ok`, `stale`, `retained`, `unavailable`, `not connected`, or `synthetic`. Cutoffs are set per feed. `logs/desk.health.json` publishes those states for outside probes.
+**Built.** `tags/staleness.py` gives each feed one state per render, using a single shared `now`: `ok`, `stale`, `retained`, `unavailable`, `not connected`, or `synthetic`. Cutoffs are set per feed. A sample stamped more than 15 minutes after `now` counts as past the red cutoff, so a bad clock can't show as live. `logs/desk.health.json` publishes those states for outside probes. `desk_pull.summarize()` applies the same rule per tag: one old hub on a fresh feed reports `stale` with no value.
 
-**Built (step 2).** `spire_reactor/signals.py` turns state changes into `Signal` records on every pull:
+**Built (step 2).** `spire_reactor/signals.py` turns state changes into `Signal` records on every pull, and again on every desk render (`desk_pull.refresh_signals`), so a feed that ages out between pulls still raises:
 
 | Kind | Raised when | Severity |
 | --- | --- | --- |
 | `feed_down` | a feed that was `ok` goes `unavailable` | alert |
-| `feed_stale` | a feed that was `ok` goes `stale` or `retained` | watch |
+| `feed_stale` | a feed that was `ok` goes `stale` or `retained`; the banner names the age of the last good reading | watch, then alert once that reading is past the feed's red cutoff |
 | `feed_recovered` | a feed with an open feed signal is `ok` again (this also clears that signal) | info |
 | `grid_eea` | ERCOT EEA level is 1 or higher | alert |
 | `grid_reserves_low` | ERCOT PRC is under 3,000 MW (watch) or 2,500 MW (alert); change with `ERCOT_PRC_WATCH_MW` and `ERCOT_PRC_ALERT_MW` | watch / alert |
@@ -108,7 +110,7 @@ A few rules shape when signals fire:
 - Grid signals are read only while ERCOT is `ok`, so a stale reading can't raise or clear one.
 - The last states and open signals persist in `logs/signals.json` (override: `OPENALPHA_SIGNALS_PATH`), so a desk restarted mid-outage still raises the outage, and a restart doesn't repeat signals already shown.
 
-Each signal cites its evidence (tag, as-of time, value), is written to the audit log when raised or cleared, and shows as a banner on the desk, most severe first. The signals view comes in step 3.
+Each signal cites its evidence (tag, as-of time, value), is written to the audit log when raised or cleared, and shows as a banner on the desk, most severe first. If the signal check itself fails, the banner says "Signals unavailable" instead of showing nothing. The signals view comes in step 3.
 
 The live push uses Streamlit's existing 60-second fragment for v1, with no new infrastructure. A server-sent event stream from the FastAPI app (`spire_reactor/main.py`) is the upgrade path if sub-minute updates are needed.
 
@@ -126,6 +128,16 @@ The live push uses Streamlit's existing 60-second fragment for v1, with no new i
 ### 5. Audit log
 
 **Built (step 2).** `spire_reactor/audit/log.py`. `logs/audit/YYYY-MM-DD.jsonl` (override: `OPENALPHA_AUDIT_DIR`) is append-only and chained across days. Each record holds `seq`, `ts_utc`, `kind`, `actor`, `action`, `detail`, `prev_hash`, and `hash`. The hash is SHA-256 of the previous hash plus the canonical JSON of the record, which makes the log tamper-evident. `verify()` walks the chain, and `problems()` names each break. Writers take a file lock and re-read the tail before each append, so the desk and the API process can share one chain. Every write is fsynced. The desk calls `audit.record()`, which never raises: a failed write is noted in `last_error` and the desk carries on.
+
+Hardening:
+
+- **Crash tails.** A crash mid-write can leave a last line with no newline. The next append cuts it and writes a `system` record (`repair_partial_tail`) naming the bytes dropped and their SHA-256, so the repair is itself on the chain.
+- **Junk rows.** `verify()` and `problems()` never raise. A row that isn't a JSON object, has a non-integer `seq`, or holds bad UTF-8 is reported as a break.
+- **Day files.** A record goes into the newer of its own UTC day and the newest file's day, so a backdated event or a clock step back can't land in an older file. `ts_utc` keeps the event's own time.
+- **Truncation.** `head.json` holds the newest seq and hash. `verify()` compares it, which catches a cut tail or a deleted newest file. Someone who can rewrite both the files and `head.json` can still hide a cut: this is tamper-evidence against accidents and casual edits, not a signature.
+- **Secrets.** Credential-looking keys, plus `key=value` and `Bearer` / `Basic` tokens inside text, are replaced with `[redacted]` before hashing. Files are created with mode 0600.
+
+**Later (not v1).** Day files are never rotated or compacted. A retention policy, with a signed checkpoint record that carries the chain across a pruned range, comes when a deployment needs it.
 
 What gets logged (`desk_action` arrives with step 3):
 

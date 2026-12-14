@@ -299,3 +299,21 @@ def test_pull_stores_file_drop_tags_audits_and_signals(
     assert ("ercot", "feed_down") in raised and ("open-meteo", "feed_down") in raised
     assert {s.source for s in get_tracker().open_signals()} >= {"ercot", "open-meteo"}
     assert get_audit_log().verify()
+
+
+def test_oversized_file_is_refused_before_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _csv(tmp_path / "hub.csv", [(NOW.isoformat(), float(i)) for i in range(200)])
+    monkeypatch.setenv("OPENALPHA_FILE_DROP_MAX_MB", "0.001")  # about 1 KB
+    out = fetch_file_drop(_drop(tmp_path, [DATASET]))
+    assert out["ok"] is False and out["samples"] == []
+    assert "over the" in out["message"] and "MB cap" in out["message"]
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "-5", "0", "nan"])
+def test_bad_size_cap_falls_back_to_default(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    from spire_reactor.ingest.file_drop import max_file_bytes
+
+    monkeypatch.setenv("OPENALPHA_FILE_DROP_MAX_MB", raw)
+    assert max_file_bytes() == 50 * 1024 * 1024

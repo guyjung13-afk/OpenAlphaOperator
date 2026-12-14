@@ -1,6 +1,9 @@
 """
 File-drop connector: CSV or Parquet files in a local folder become tags.
 
+In v1 the drop folder holds public or sample data only. It is the shape a
+customer lake will plug into later, not a place for confidential data today.
+
 This is the stand-in for a customer data lake. It needs no vendor SDK and
 no credentials, and it uses the same ``Connector`` contract a lake, SQL,
 or stream adapter will use later.
@@ -30,6 +33,9 @@ Rules:
     (WX, EIA, ERCOT, PJM), so a file can never stand in for a live public feed.
   * Rows with a bad timestamp or value are skipped and counted, never guessed.
   * The newest 800 rows per dataset are kept, matching the store's cap.
+  * A file larger than ``OPENALPHA_FILE_DROP_MAX_MB`` (default 50) is refused
+    before it is read, so one oversized export cannot stall the desk.
+  * Parquet needs ``pyarrow`` (pinned in requirements.txt).
 """
 
 from __future__ import annotations
@@ -56,6 +62,18 @@ SOURCE = "file-drop"
 PUBLIC_FAMILIES = frozenset({"WX", "EIA", "ERCOT", "PJM"})
 MAX_ROWS = 800
 DEFAULT_STALE_HOURS = 24.0
+DEFAULT_MAX_MB = 50.0
+
+
+def max_file_bytes() -> int:
+    """Largest file the drop will read, from ``OPENALPHA_FILE_DROP_MAX_MB``."""
+    try:
+        mb = float(os.getenv("OPENALPHA_FILE_DROP_MAX_MB") or DEFAULT_MAX_MB)
+    except ValueError:
+        mb = DEFAULT_MAX_MB
+    if not math.isfinite(mb) or mb <= 0:
+        mb = DEFAULT_MAX_MB
+    return int(mb * 1024 * 1024)
 
 
 def drop_dir() -> Path | None:
@@ -85,6 +103,9 @@ def _inside(base: Path, name: Any) -> Path:
         raise ValueError(f"file {name!r} not found")
     if path.suffix.lower() not in {".csv", ".parquet"}:
         raise ValueError(f"file {name!r} is not .csv or .parquet")
+    size, cap = path.stat().st_size, max_file_bytes()
+    if size > cap:
+        raise ValueError(f"file {name!r} is {size / 1048576:.1f} MB, over the {cap / 1048576:.0f} MB cap")
     return path
 
 

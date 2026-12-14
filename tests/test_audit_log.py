@@ -152,3 +152,95 @@ def test_ask_desk_writes_model_and_tool_records() -> None:
     assert model["detail"]["tools"] == ["list_tags"]
     assert model["detail"]["guard"] in {"passed", "rewritten"}
     assert get_audit_log().verify()
+
+
+# -- Dewey's step 2 review: crash tails, junk rows, backdating, truncation --
+
+
+def test_partial_last_line_is_cut_and_the_repair_is_on_the_chain(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("a"))
+    path = log.files()[-1]
+    with path.open("ab") as handle:
+        handle.write(b'{"seq": 2, "half a rec')  # crash mid-write, no newline
+    nxt = log.append(_event("b"))
+    rows = log.records()
+    assert [r["action"] for r in rows] == ["a", "repair_partial_tail", "b"]
+    repair = rows[1]
+    assert repair["kind"] == "system"
+    assert repair["detail"]["dropped_bytes"] == len(b'{"seq": 2, "half a rec')
+    assert len(repair["detail"]["fragment_sha256"]) == 64
+    assert nxt["seq"] == 3
+    assert log.verify(), log.problems()
+
+
+@pytest.mark.parametrize("junk", [b"[1, 2]", b"5", b"null", b"not json", b"\xff\xfe\xfa"])
+def test_junk_rows_are_reported_not_raised(tmp_path: Path, junk: bytes) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("a"))
+    with log.files()[-1].open("ab") as handle:
+        handle.write(junk + b"\n")
+    problems = log.problems()
+    assert problems and any("unparseable" in p for p in problems)
+    assert not log.verify()
+
+
+def test_non_int_seq_is_reported_not_raised(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("a"))
+    path = log.files()[-1]
+    row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    row["seq"] = "one"
+    _rewrite(path, [json.dumps(row)])
+    problems = log.problems()
+    assert any("seq one" in p for p in problems)
+
+
+def test_backdated_event_never_lands_in_an_older_file(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("today", T0 + timedelta(hours=1)))  # 2026-12-14
+    old = log.append(_event("backdated", T0 - timedelta(days=3)))
+    assert [p.name for p in log.files()] == ["2026-12-14.jsonl"]
+    assert old["ts_utc"].startswith("2026-12-10")  # the event keeps its own time
+    assert [r["action"] for r in log.records()] == ["today", "backdated"]
+    assert log.verify()
+
+
+def test_truncated_tail_is_caught_by_head(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    for name in ("a", "b", "c"):
+        log.append(_event(name))
+    path = log.files()[-1]
+    _rewrite(path, path.read_text(encoding="utf-8").splitlines()[:2])
+    assert any("tail truncated" in p for p in log.problems())
+
+
+def test_deleted_newest_file_is_caught_by_head(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("a", T0))
+    log.append(_event("b", T0 + timedelta(hours=1)))
+    log.files()[-1].unlink()
+    assert any("tail truncated" in p for p in log.problems())
+
+
+def test_secret_values_inside_text_are_redacted(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    rec = log.append(
+        _event(
+            "pull",
+            url="https://api.eia.gov/v2/x?api_key=abc123SECRET&frequency=hourly",
+            header="Authorization: Bearer eyJhbGciOi.payload.sig",
+            note="password: hunter2",
+        )
+    )
+    raw = log.files()[-1].read_text(encoding="utf-8")
+    for secret in ("abc123SECRET", "eyJhbGciOi", "hunter2"):
+        assert secret not in raw
+    assert "frequency=hourly" in rec["detail"]["url"]
+
+
+def test_files_are_private(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append(_event("a"))
+    for path in [*log.files(), tmp_path / "head.json"]:
+        assert path.stat().st_mode & 0o077 == 0, path

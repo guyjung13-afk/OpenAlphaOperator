@@ -6,8 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from spire_reactor.signals import SignalTracker, prc_lines
-from spire_reactor.tags.schema import ercot_eea_tag, ercot_prc_tag
+from spire_reactor.signals import SignalTracker, describe, prc_lines
+from spire_reactor.tags.schema import catalog, ercot_eea_tag, ercot_prc_tag
 from spire_reactor.tags.store import TagSample, TagStore
 
 pytestmark = pytest.mark.unit
@@ -30,6 +30,14 @@ def _grid_store(*, eea: float | None = None, prc: float | None = None) -> TagSto
     return store
 
 
+def _feed_store(source: str, at: datetime) -> TagStore:
+    """A store whose newest good key sample for ``source`` is at ``at``."""
+    spec = next(s for s in catalog().values() if s.source == source and s.key)
+    store = TagStore()
+    store.upsert([TagSample(spec.tag, at, 1.0, spec.unit, "good", source)])
+    return store
+
+
 def test_ok_to_unavailable_raises_feed_down_alert() -> None:
     tracker = SignalTracker()
     tracker.update({"ercot": "ok"}, TagStore(), now=T0)
@@ -41,10 +49,35 @@ def test_ok_to_unavailable_raises_feed_down_alert() -> None:
 @pytest.mark.parametrize("state", ["stale", "retained"])
 def test_ok_to_stale_raises_watch(state: str) -> None:
     tracker = SignalTracker()
-    tracker.update({"eia": "ok"}, TagStore(), now=T0)
-    assert _kinds(tracker.update({"eia": state}, TagStore(), now=T0)) == [
-        ("eia", "feed_stale", "watch")
-    ]
+    store = _feed_store("eia", T0 - timedelta(days=4))  # past amber, inside red
+    tracker.update({"eia": "ok"}, store, now=T0)
+    change = tracker.update({"eia": state}, store, now=T0)
+    assert _kinds(change) == [("eia", "feed_stale", "watch")]
+    assert "last good reading 4d ago" in change["raised"][0].message
+
+
+def test_stale_escalates_to_alert_past_the_red_cutoff() -> None:
+    tracker = SignalTracker()
+    store = _feed_store("ercot", T0 - timedelta(minutes=30))  # amber for ERCOT
+    tracker.update({"ercot": "ok"}, store, now=T0 - timedelta(minutes=10))
+    first = tracker.update({"ercot": "stale"}, store, now=T0)
+    assert _kinds(first) == [("ercot", "feed_stale", "watch")]
+    later = T0 + timedelta(hours=2)  # last good is now 2h30m old, past the 60 min red line
+    second = tracker.update({"ercot": "stale"}, store, now=later)
+    assert _kinds(second) == [("ercot", "feed_stale", "alert")]
+    signal = second["raised"][0]
+    assert signal.since_utc == T0  # escalation keeps the first since
+    assert "last good reading 2h 30m ago" in signal.message
+    # Same band again does not re-raise.
+    assert tracker.update({"ercot": "stale"}, store, now=later + timedelta(minutes=1))["raised"] == []
+
+
+def test_banner_line_names_the_age_at_render_time() -> None:
+    tracker = SignalTracker()
+    store = _feed_store("ercot", T0 - timedelta(minutes=30))
+    tracker.update({"ercot": "ok"}, store, now=T0 - timedelta(minutes=10))
+    signal = tracker.update({"ercot": "stale"}, store, now=T0)["raised"][0]
+    assert describe(signal, T0 + timedelta(minutes=15)) == "ERCOT feed is stale; last good reading 45 min ago."
 
 
 def test_same_state_does_not_re_raise() -> None:
