@@ -41,6 +41,8 @@ OpenAlphaOperator/
 
 Tag names, units, and timestamps are documented in [docs/PUBLIC_TAGS.md](docs/PUBLIC_TAGS.md). The map is `spire_reactor/tags/schema.py`.
 
+The layers, contracts, and the v1 build plan are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 | Source | Login | What it supplies |
 |--------|--------|------------------|
 | **Open-Meteo** | No | `WX.{SITE}.*` temperature, wind, humidity |

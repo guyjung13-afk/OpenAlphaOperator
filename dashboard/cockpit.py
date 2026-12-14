@@ -18,6 +18,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from spire_reactor.ingest.desk_pull import (
     collect_public_desk,
+    refresh_signals,
     summarize,
 )
 from spire_reactor.ingest.ercot_grid import load_grid_snapshot
@@ -32,6 +33,8 @@ from spire_reactor.ingest.public_feeds import (
     fetch_radar_overlay,
 )
 from spire_reactor.model.ollama_desk import ask_desk, ollama_model, probe_ollama
+from spire_reactor.signals import describe as describe_signal
+from spire_reactor.signals import get_tracker
 from spire_reactor.tags.derived import (
     houston_north_spread,
     houston_north_spread_at,
@@ -795,6 +798,25 @@ def _desk_footer() -> None:
     st.markdown(f'<div class="desk-footer">{html.escape(DESK_FOOTER)}</div>', unsafe_allow_html=True)
 
 
+def _signal_banner() -> None:
+    """Open outage and grid signals, most severe first. Each line names its feed and state."""
+    now = utc_now()
+    try:
+        # Re-check at render time: a feed can age out between pulls.
+        refresh_signals(get_store(), now=now)
+        open_signals = get_tracker().open_signals()
+    except Exception:  # noqa: BLE001 - fail visible, never silently empty
+        st.warning("Signals unavailable: outage and grid alerts could not be checked. Feed chips still show state.")
+        return
+    for signal in open_signals[:4]:
+        since = _clock(signal.since_utc)
+        line = f"{describe_signal(signal, now)} Since {since}."
+        if signal.severity == "alert":
+            st.error(line)
+        elif signal.severity == "watch":
+            st.warning(line)
+
+
 @st.fragment(run_every=timedelta(seconds=60))
 def _desk_fragment() -> None:
     _ensure_feeds()
@@ -802,6 +824,7 @@ def _desk_fragment() -> None:
     store = get_store()
     if store.mode() == "synthetic":
         st.warning("SYNTHETIC — offline sample, not a measurement. Refresh live feeds to clear it.")
+    _signal_banner()
 
     by_source = {str(row.get("source")): row for row in evaluate_all(store=store, now=now)}
     stale = stale_key_rows(store=store, now=now)

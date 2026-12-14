@@ -11,6 +11,7 @@ python-dotenv>=1.0.0,<2.0
 redis>=5.0.0,<6.0
 pandas>=2.2.0,<3.0
 numpy>=1.26.0,<3.0
+pyarrow>=14.0,<27  # Parquet for the file-drop connector
 
 # Dashboard
 streamlit>=1.40.0,<2.0

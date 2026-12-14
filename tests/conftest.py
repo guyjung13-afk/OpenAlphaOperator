@@ -8,7 +8,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """
     Keep unit tests free of host secrets and accidental live writes.
 
@@ -31,6 +31,11 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     ]
     for k in keys:
         monkeypatch.delenv(k, raising=False)
+    # Audit log and signal state never land in the repo's logs/ during tests.
+    scratch = tmp_path_factory.mktemp("desk-records")
+    monkeypatch.setenv("OPENALPHA_AUDIT_DIR", str(scratch / "audit"))
+    monkeypatch.setenv("OPENALPHA_SIGNALS_PATH", str(scratch / "signals.json"))
+    monkeypatch.delenv("OPENALPHA_FILE_DROP_DIR", raising=False)
     # Default demo on for tests unless a case overrides
     monkeypatch.setenv("DEMO_MODE", "true")
     yield
