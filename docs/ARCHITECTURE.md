@@ -1,6 +1,6 @@
 # OpenAlphaOperator architecture
 
-Status: plan of record for the v1 backend, written 2026-12-13 against `main` at `71e2c69`.
+Status: plan of record for the v1 backend, written 2026-12-13 against `main` at `71e2c69`. Step 2 (connector registry, file drop, signals, audit log) is built on this branch.
 Each part below is marked **Built** (on `main` today) or **Planned** (the step in the build plan that delivers it).
 
 ## What the system is
@@ -21,14 +21,14 @@ Five rules hold across every layer:
 flowchart LR
   subgraph Sources
     P[Public feeds<br/>Open-Meteo, EIA, ERCOT, PJM]
-    F[File drop<br/>Parquet / CSV]:::planned
+    F[File drop<br/>Parquet / CSV]
     E[Enterprise adapters<br/>lake, SQL, stream]:::later
   end
   subgraph Core
-    C[Connector registry]:::planned
+    C[Connector registry]
     S[(Tag store<br/>logs/tag-store.json)]
     H[Feed state + staleness]
-    G[Signal service<br/>outage + grid]:::planned
+    G[Signal service<br/>outage + grid]
   end
   subgraph Brain
     M[Model adapter<br/>qwen3.5:9b / LoRA]
@@ -36,7 +36,7 @@ flowchart LR
     GU[Answer guard]
   end
   subgraph Records
-    L[(Audit log<br/>hash-chained JSONL)]:::planned
+    L[(Audit log<br/>hash-chained JSONL)]
   end
   UI[Streamlit desk]
   P --> C
@@ -59,9 +59,21 @@ flowchart LR
 
 **Built.** `spire_reactor/ingest/desk_pull.py` pulls four public feeds in parallel and turns each into one feed result dict: `source`, `ok`, `state`, `message`, `samples`. ERCOT grid conditions (PRC reserves, EEA level) come from `ingest/ercot_grid.py`. A failed pull returns `ok=False` and no samples. Pull states are `ok`, `stale`, `unavailable`, `not_connected`, and `synthetic`. If a feed that already has good samples fails, `_retain_last_good` sets its pull state to `stale` with `retained: True`, drops the new samples, and keeps the earlier points in the store. `tags/staleness.py` then shows those points under the display state `retained`, never as live.
 
-**Planned (step 2).** That dict becomes the formal `Connector` contract in `spire_reactor/contracts.py`. A connector has an `id`, a `kind` (`public`, `file`, `lake`, `sql`, `stream`) and a no-argument `fetch()` that returns a `FeedResult` with a pull state from `PULL_STATES`. Display states (`DISPLAY_STATES`) stay the job of `tags/staleness.py`. `feed_result_problems()` checks any result before it reaches the store. A registry replaces the hardcoded job table in `_pull_feeds`, and the four public feeds register first.
+**Built (step 2).** That dict is the formal `Connector` contract in `spire_reactor/contracts.py`. A connector has an `id`, a `kind` (`public`, `file`, `lake`, `sql`, `stream`), and a no-argument `fetch()` that returns a `FeedResult` with a pull state from `PULL_STATES`. Display states (`DISPLAY_STATES`) stay the job of `tags/staleness.py`.
 
-The first non-public connector is a **file drop**: Parquet or CSV files placed in a local folder, mapped to tags by a small YAML manifest. It's the stand-in for a customer data lake. It proves the seam with no vendor SDK and no credentials.
+`spire_reactor/ingest/registry.py` replaces the hardcoded job table in `_pull_feeds`. The four public feeds register first, then the file drop. Every result is checked before it reaches the store, in two layers:
+
+- **Header break** (bad source, state, or `ok` flag, or a raised exception): the result becomes a failed pull that names the problem and carries no numbers.
+- **Bad rows:** only those rows are dropped. These are the same rows `desk_pull` already skipped (no value, non-finite value, malformed tag). A naive timestamp is read as UTC, as before, and the feed message says how many rows were dropped.
+
+The first non-public connector is the **file drop** (`spire_reactor/ingest/file_drop.py`), the stand-in for a customer data lake. CSV or Parquet files go in the folder named by `OPENALPHA_FILE_DROP_DIR`, and a `manifest.json` maps them to tags. It needs no vendor SDK and no credentials. Its rules:
+
+- No folder set means it isn't pulled at all, and the health file is unchanged.
+- File paths can't escape the folder.
+- A dataset can't use a public tag or family (`WX`, `EIA`, `ERCOT`, `PJM`), so a file can never stand in for a live feed.
+- Bad rows are skipped and counted, never filled in.
+- `stale_after_hours` sets the source's live window through `staleness.register_cutoffs`.
+- Its tags join the catalog through `schema.register_source_specs`, so the model's three tools read them like any other tag.
 
 **Later (not v1).** Lake (S3/ADLS/Delta/Iceberg), SQL warehouse, and stream (Kafka/MQTT) adapters implement the same contract. Each one lives behind an optional extra, so the base install stays small.
 
@@ -79,7 +91,24 @@ The model reads the store through three tools: `list_tags`, `latest_pi_tag`, and
 
 **Built.** `tags/staleness.py` gives each feed one state per render, using a single shared `now`: `ok`, `stale`, `retained`, `unavailable`, `not connected`, or `synthetic`. Cutoffs are set per feed. `logs/desk.health.json` publishes those states for outside probes.
 
-**Planned (step 2).** A signal service turns state changes into `Signal` records. The kinds are `feed_down`, `feed_stale`, `feed_recovered`, `grid_eea`, and `grid_reserves_low`, with severities `info`, `watch`, and `alert`. Each signal cites its evidence: the tag, the as-of time, and the value that raised it. Signals are written to the audit log and pushed to the desk, which shows them as a banner and a signals view.
+**Built (step 2).** `spire_reactor/signals.py` turns state changes into `Signal` records on every pull:
+
+| Kind | Raised when | Severity |
+| --- | --- | --- |
+| `feed_down` | a feed that was `ok` goes `unavailable` | alert |
+| `feed_stale` | a feed that was `ok` goes `stale` or `retained` | watch |
+| `feed_recovered` | a feed with an open feed signal is `ok` again (this also clears that signal) | info |
+| `grid_eea` | ERCOT EEA level is 1 or higher | alert |
+| `grid_reserves_low` | ERCOT PRC is under 3,000 MW (watch) or 2,500 MW (alert); change with `ERCOT_PRC_WATCH_MW` and `ERCOT_PRC_ALERT_MW` | watch / alert |
+
+A few rules shape when signals fire:
+
+- A feed signal needs a change from `ok`. A feed with no key or no first sample shows on its chip, not as an alert.
+- `not connected` and `synthetic` never raise anything.
+- Grid signals are read only while ERCOT is `ok`, so a stale reading can't raise or clear one.
+- The last states and open signals persist in `logs/signals.json` (override: `OPENALPHA_SIGNALS_PATH`), so a desk restarted mid-outage still raises the outage, and a restart doesn't repeat signals already shown.
+
+Each signal cites its evidence (tag, as-of time, value), is written to the audit log when raised or cleared, and shows as a banner on the desk, most severe first. The signals view comes in step 3.
 
 The live push uses Streamlit's existing 60-second fragment for v1, with no new infrastructure. A server-sent event stream from the FastAPI app (`spire_reactor/main.py`) is the upgrade path if sub-minute updates are needed.
 
@@ -96,9 +125,9 @@ The live push uses Streamlit's existing 60-second fragment for v1, with no new i
 
 ### 5. Audit log
 
-**Planned (step 2).** `logs/audit/YYYY-MM-DD.jsonl` is append-only. Each record holds `seq`, `ts_utc`, `kind`, `actor`, `action`, `detail`, `prev_hash`, and `hash`. The hash is SHA-256 of the previous hash plus the canonical JSON of the record, which makes the log tamper-evident. `verify()` walks the chain.
+**Built (step 2).** `spire_reactor/audit/log.py`. `logs/audit/YYYY-MM-DD.jsonl` (override: `OPENALPHA_AUDIT_DIR`) is append-only and chained across days. Each record holds `seq`, `ts_utc`, `kind`, `actor`, `action`, `detail`, `prev_hash`, and `hash`. The hash is SHA-256 of the previous hash plus the canonical JSON of the record, which makes the log tamper-evident. `verify()` walks the chain, and `problems()` names each break. Writers take a file lock and re-read the tail before each append, so the desk and the API process can share one chain. Every write is fsynced. The desk calls `audit.record()`, which never raises: a failed write is noted in `last_error` and the desk carries on.
 
-What gets logged:
+What gets logged (`desk_action` arrives with step 3):
 
 | Kind | When | Detail holds |
 | --- | --- | --- |
@@ -109,7 +138,7 @@ What gets logged:
 | `signal` | each signal raised or cleared | the `Signal` record |
 | `system` | start, stop, config change | version, model, paths |
 
-Secrets, API keys, and full prompts with keys are never logged. The log is local and private by default, and an export command copies a date range for review.
+Detail keys that look like credentials (`api_key`, `token`, `secret`, `password`, `authorization`, `credential`) are replaced with `[redacted]` before hashing. Long text is cut at 2,000 characters. Ingest records carry counts and as-of times, not values. The log is local and private by default. An export command comes with step 4's monitoring.
 
 ### 6. UI
 
@@ -157,6 +186,6 @@ All of these are in `spire_reactor/contracts.py` and covered by `tests/test_cont
 | --- | --- | --- |
 | `Connector` / `FeedResult` | `fetch() -> {source, ok, state, message, samples}`; `ok` is true only when state is `ok` | the feed builders in `ingest/desk_pull.py` |
 | `ModelAdapter` | `chat(messages) -> {content, tool_calls}`; adapter binds its tools | the `chat` hook on `ask_desk` |
-| `AuditSink` / `AuditEvent` | `append(event) -> record`, `verify() -> bool` | planned, step 2 |
-| `Signal` | `source, kind, severity, since_utc, message, evidence` | planned, step 2 |
+| `AuditSink` / `AuditEvent` | `append(event) -> record`, `verify() -> bool` | `audit/log.py` `AuditLog` |
+| `Signal` | `source, kind, severity, since_utc, message, evidence` | `signals.py` `SignalTracker` |
 | `DESK_ACTIONS` | allowlist with typed params | planned wiring, step 3 |

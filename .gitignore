@@ -61,6 +61,10 @@ coverage.xml
 logs/tag-store.json
 logs/ercot-grid.json
 
+# Local records: audit chain and signal state stay on the box.
+logs/audit/
+logs/signals.json
+
 # CPU fine-tune outputs. The base model stays in the Hugging Face cache.
 .venv-finetune/
 data/finetune/

@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from spire_reactor.audit import record as audit_record
 from spire_reactor.tags.schema import catalog, desk_timezone, desk_timezone_name, spec_for
 from spire_reactor.tags.staleness import FEED_OK, FEED_ORDER, resolve_feed_state
 from spire_reactor.tags.store import TagStore, get_store
@@ -354,6 +355,66 @@ def ask_desk(
     chat: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
+    Ask the local model to call tag tools, and write the exchange to the audit log.
+
+    See ``_ask_desk`` for the behavior. The audit write is best-effort and
+    never changes the answer.
+    """
+    moment = _desk_now(now)
+    result = _ask_desk(question, store, host=host, model=model, now=moment, chat=chat)
+    _audit_exchange(question, result, moment)
+    return result
+
+
+def _rows(result: Any) -> int:
+    if not isinstance(result, dict):
+        return 0
+    for key in ("points", "tags"):
+        if isinstance(result.get(key), list):
+            return len(result[key])
+    return 1 if result.get("aggregate_value") is not None else 0
+
+
+def _audit_exchange(question: str, result: dict[str, Any], moment: datetime) -> None:
+    actor = f"model:{result.get('model') or ollama_model()}"
+    calls = [c for c in result.get("calls") or [] if isinstance(c, dict)]
+    for call in calls:
+        audit_record(
+            "tool_call",
+            actor,
+            str(call.get("name") or ""),
+            {
+                "arguments": call.get("arguments") or {},
+                "rows": _rows(call.get("result")),
+                "source_state": (call.get("result") or {}).get("source_state"),
+            },
+            now=moment,
+        )
+    audit_record(
+        "model_call",
+        actor,
+        "ask",
+        {
+            "question": (question or "").strip(),
+            "ok": bool(result.get("ok")),
+            "tools": [str(c.get("name") or "") for c in calls],
+            "guard": result.get("guard") or "",
+            "error": result.get("error"),
+        },
+        now=moment,
+    )
+
+
+def _ask_desk(
+    question: str,
+    store: TagStore | None = None,
+    *,
+    host: str | None = None,
+    model: str | None = None,
+    now: datetime | None = None,
+    chat: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
     Ask the local model to call tag tools.
 
     The returned ``calls`` list is what the dashboard charts. Assistant prose
@@ -475,6 +536,7 @@ def ask_desk(
 
     guarded, calls = _guard_message(text, note.strip(), calls, tag_store, moment)
     return {
+        "guard": "rewritten" if guarded != note.strip() else "passed",
         "ok": True,
         "host": base,
         "model": chosen,

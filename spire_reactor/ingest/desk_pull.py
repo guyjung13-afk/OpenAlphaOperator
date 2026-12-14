@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from spire_reactor.audit import record as audit_record
+from spire_reactor.ingest import registry
 from spire_reactor.ingest.ercot_grid import fetch_ercot_grid
 from spire_reactor.ingest.ercot_lmp import backfill_ercot_around, fetch_ercot_lmp
+from spire_reactor.ingest.file_drop import FileDropConnector
 from spire_reactor.ingest.pjm_lmp import fetch_pjm_lmp
 from spire_reactor.ingest.public_feeds import (
     DEFAULT_LAT,
@@ -20,6 +22,7 @@ from spire_reactor.ingest.public_feeds import (
     fetch_eia_natural_gas_price,
     fetch_open_meteo,
 )
+from spire_reactor.signals import get_tracker, signal_to_dict
 from spire_reactor.tags.schema import (
     QUALITY_GOOD,
     QUALITY_SYNTHETIC,
@@ -247,10 +250,50 @@ def _apply(feeds: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
     store.set_health(health)
     store.set_mode(mode)
     store.mark_fetched(fetched)
-    publish_feed_states(store, now=fetched)
+    states = publish_feed_states(store, now=fetched)
     if mode != "synthetic":
         _write_desk_health_file(store, mode, now=fetched)
+    _record_pull(feeds, states, samples, mode=mode, now=fetched)
+    if mode != "synthetic":
+        _update_signals(states, store, now=fetched)
     return summarize(now=fetched)
+
+
+def _record_pull(
+    feeds: list[dict[str, Any]],
+    states: dict[str, str],
+    samples: list[TagSample],
+    *,
+    mode: str,
+    now: datetime,
+) -> None:
+    """One ingest audit record per pull: per-feed state, count, newest as-of. No values."""
+    per_feed: dict[str, dict[str, Any]] = {}
+    for feed in feeds:
+        source = str(feed.get("source") or "")
+        mine = [s for s in samples if s.source == source]
+        newest = max((s.ts_utc for s in mine), default=None)
+        per_feed[source] = {
+            "pull_state": str(feed.get("pull_state") or feed.get("state") or ""),
+            "state": states.get(source, ""),
+            "samples": len(mine),
+            "newest_as_of": newest,
+            "message": str(feed.get("message") or "")[:300],
+        }
+    audit_record("ingest", "ingest", "pull", {"mode": mode, "feeds": per_feed}, now=now)
+
+
+def _update_signals(states: dict[str, str], store: Any, *, now: datetime) -> None:
+    """Raise and clear outage and grid signals; each change is an audit record."""
+    try:
+        change = get_tracker().update(states, store, now=now)
+    except Exception as exc:  # noqa: BLE001 - signals must never stop a pull
+        audit_record("system", "system", "signal_error", {"error": str(exc)}, now=now)
+        return
+    for signal in change["raised"]:
+        audit_record("signal", "system", "raise", signal_to_dict(signal), now=now)
+    for signal in change["cleared"]:
+        audit_record("signal", "system", "clear", signal_to_dict(signal), now=now)
 
 
 def summarize(now: datetime | None = None) -> dict[str, Any]:
@@ -410,31 +453,26 @@ def _pjm_feed(api_key: str) -> dict[str, Any]:
     return fetch_pjm_lmp(api_key=api_key)
 
 
+def _register_builtin_connectors() -> None:
+    """The four public feeds, then the file drop. Keys are read at pull time."""
+    builtins = (
+        registry.FunctionConnector("open-meteo", "public", lambda: _weather_feed(DEFAULT_LAT, DEFAULT_LON)),
+        registry.FunctionConnector("eia", "public", lambda: _eia_feed(_saved_secret("eia", "api_key", "EIA_API_KEY"))),
+        registry.FunctionConnector("ercot", "public", lambda: _ercot_feed()),
+        registry.FunctionConnector("pjm", "public", lambda: _pjm_feed(_saved_secret("pjm", "api_key", "PJM_API_KEY"))),
+        FileDropConnector(),
+    )
+    for connector in builtins:
+        registry.register(connector, replace=True)
+
+
+_register_builtin_connectors()
+
+
 def _pull_feeds() -> list[dict[str, Any]]:
-    eia_key = _saved_secret("eia", "api_key", "EIA_API_KEY")
-    pjm_key = _saved_secret("pjm", "api_key", "PJM_API_KEY")
-    jobs = {
-        "open-meteo": lambda: _weather_feed(DEFAULT_LAT, DEFAULT_LON),
-        "eia": lambda: _eia_feed(eia_key),
-        "ercot": _ercot_feed,
-        "pjm": lambda: _pjm_feed(pjm_key),
-    }
-    feeds: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        future_map = {pool.submit(fn): name for name, fn in jobs.items()}
-        for future in as_completed(future_map):
-            name = future_map[future]
-            try:
-                feeds[name] = future.result()
-            except Exception as exc:  # noqa: BLE001
-                feeds[name] = {
-                    "source": name,
-                    "ok": False,
-                    "state": "unavailable",
-                    "message": f"source unavailable: {exc}",
-                    "samples": [],
-                }
-    return [feeds[name] for name in ("open-meteo", "eia", "ercot", "pjm")]
+    """Every enabled connector, in registration order, checked against the feed contract."""
+    enabled = [c for c in registry.connectors() if getattr(c, "enabled", lambda: True)()]
+    return registry.pull_all(enabled)
 
 
 def collect_public_desk() -> dict[str, Any]:

@@ -265,8 +265,29 @@ def _pjm_specs() -> list[TagSpec]:
     ]
 
 
-def catalog() -> dict[str, TagSpec]:
-    """All public tags the desk will query. Built from env (site, EIA id)."""
+# Tags declared at run time by connectors other than the built-in public feeds
+# (e.g. the file drop). Keyed by source so a connector replaces only its own set.
+_EXTRA_SPECS: dict[str, tuple[TagSpec, ...]] = {}
+
+
+def register_source_specs(source: str, specs: Iterable[TagSpec]) -> None:
+    """Replace the run-time tags for ``source``. Built-in public tags cannot be overridden."""
+    builtin = _builtin_catalog()
+    kept = tuple(spec for spec in specs if spec.source == source and spec.tag not in builtin)
+    if kept:
+        _EXTRA_SPECS[source] = kept
+    else:
+        _EXTRA_SPECS.pop(source, None)
+
+
+def clear_source_specs(source: str | None = None) -> None:
+    if source is None:
+        _EXTRA_SPECS.clear()
+    else:
+        _EXTRA_SPECS.pop(source, None)
+
+
+def _builtin_catalog() -> dict[str, TagSpec]:
     specs: Iterable[TagSpec] = (
         *_weather_specs(),
         *_eia_specs(),
@@ -275,6 +296,15 @@ def catalog() -> dict[str, TagSpec]:
         *_pjm_specs(),
     )
     return {spec.tag: spec for spec in specs}
+
+
+def catalog() -> dict[str, TagSpec]:
+    """All tags the desk will query: built-in public tags, then run-time connector tags."""
+    items = _builtin_catalog()
+    for specs in _EXTRA_SPECS.values():
+        for spec in specs:
+            items.setdefault(spec.tag, spec)
+    return items
 
 
 def key_tags() -> list[TagSpec]:

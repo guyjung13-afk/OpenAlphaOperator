@@ -129,9 +129,28 @@ def _as_of_label(moment: datetime, *, daily: bool) -> str:
     return format_desk_clock(moment)
 
 
+# Live-window cutoffs for connectors registered at run time, in seconds (amber, red).
+_EXTRA_CUTOFFS: dict[str, tuple[float, float]] = {}
+
+
+def register_cutoffs(source: str, amber_sec: float, red_sec: float) -> None:
+    """Set the live window for a non-built-in source. Built-in feeds keep their rules."""
+    if source in {"ercot", "open-meteo", "eia"}:
+        raise ValueError(f"{source} cutoffs are fixed by WAL-2026-11-19-02")
+    amber = max(1.0, float(amber_sec))
+    _EXTRA_CUTOFFS[source] = (amber, max(amber, float(red_sec)))
+
+
 def _cutoffs_for(source: str, as_of: datetime, now: datetime) -> tuple[str, float]:
     """Return (freshness, age_seconds) for a connected feed with a sample."""
     age = (now - as_of.astimezone(timezone.utc)).total_seconds()
+    if source in _EXTRA_CUTOFFS:
+        amber, red = _EXTRA_CUTOFFS[source]
+        if age > red:
+            return "red", age
+        if age > amber:
+            return "amber", age
+        return "live", age
     if source == "ercot":
         if age > ERCOT_RED_SEC:
             return "red", age
